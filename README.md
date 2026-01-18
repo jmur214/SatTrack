@@ -1,9 +1,5 @@
 # SatTrack - Flipper Zero Satellite Pass Tracker
 
-<p align="center">
-  <img src="flipper_app/icon.png" alt="SatTrack Icon" width="100">
-</p>
-
 **SatTrack** is a Flipper Zero application that notifies you about upcoming satellite passes overhead. It uses the Flipper Wi-Fi Dev Board (ESP32-S2) for internet access to fetch orbital data (TLE) and sync time via NTP.
 
 ## Features
