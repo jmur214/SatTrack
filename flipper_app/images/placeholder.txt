@@ -1,0 +1,18 @@
+/* UI Images Placeholder
+ * 
+ * This directory would contain additional UI assets:
+ * 
+ * - satellite.png - Satellite icon for pass list
+ * - antenna.png - Antenna/signal icon
+ * - compass.png - Compass directions
+ * 
+ * All images must be:
+ * - 1-bit (black and white only)
+ * - PNG format
+ * - Sized appropriately for Flipper's 128x64 display
+ * 
+ * Common sizes:
+ * - 10x10 for menu icons
+ * - 16x16 for status icons
+ * - 32x32 for larger graphics
+ */

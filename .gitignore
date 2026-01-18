@@ -1,0 +1,22 @@
+# OS
+.DS_Store
+
+# ESP32 / PlatformIO
+.pio/
+.vscode/
+
+# Flipper
+dist/
+build/
+.ufbt/
+*.o
+*.elf
+*.fap
+*.bin
+
+# Python
+__pycache__/
+
+# Editor
+*.swp
+*.swo

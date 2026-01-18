@@ -1,0 +1,12 @@
+App(
+    appid="sattrack",
+    name="SatTrack",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="sattrack_app",
+    stack_size=4 * 1024,
+    fap_category="GPIO",
+    fap_icon="icon.png",
+    fap_author="SatTrack",
+    fap_version="1.0",
+    fap_description="Satellite pass prediction and notification app",
+)

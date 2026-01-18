@@ -1,0 +1,20 @@
+/* Placeholder for icon.png
+ * 
+ * This should be a 10x10 1-bit PNG image.
+ * 
+ * To create the icon:
+ * 1. Create a 10x10 pixel image
+ * 2. Use only black (#000000) and white (#FFFFFF)
+ * 3. Save as PNG with no transparency
+ * 4. Place in flipper_app/icon.png
+ * 
+ * Suggested design: Simple satellite silhouette with solar panels
+ * or an orbit arc symbol.
+ * 
+ * You can use tools like:
+ * - GIMP (free)
+ * - Aseprite (for pixel art)
+ * - Online pixel art editors
+ * 
+ * The Flipper SDK's icon2header.py script can convert PNG to header.
+ */
