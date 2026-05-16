@@ -1488,7 +1488,8 @@ static int32_t sync_worker_thread(void *context) {
   sattrack_uart_send(app, "REQ UPDATE");
 
   uint32_t start = furi_get_tick();
-  while (furi_get_tick() - start < 30000) { // up to 30s for TLE fetch
+  while (furi_get_tick() - start < 60000) { // up to 60s — covers a slow WiFi
+                                            // reconnect plus the TLE fetch.
     if (sattrack_uart_read_line(app, line, sizeof(line), 500)) {
       FURI_LOG_I(TAG, "ESP32: %s", line);
 

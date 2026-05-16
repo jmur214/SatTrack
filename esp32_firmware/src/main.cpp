@@ -103,25 +103,29 @@ void setup() {
   uartProtocol.onScanRequest(handleScanRequest);
   uartProtocol.onSatList(handleSatList);
 
-  // Connect to Wi-Fi
-  USBSerial.println("Connecting to Wi-Fi...");
-  wifiConnected = wifiManager.connect(g_wifiSSID.c_str(), g_wifiPass.c_str());
-
-  if (wifiConnected) {
-    USBSerial.println("Wi-Fi connected!");
-
-    // Initialize and sync NTP
-    ntpSync.begin();
-    timeSynced = ntpSync.sync(NTP_SYNC_TIMEOUT_MS);
-
-    if (timeSynced) {
-      USBSerial.println("Time synchronized!");
-      USBSerial.printf("Current time: %lu\n", ntpSync.getUnixTime());
+  // If config.h still has the placeholder credentials, skip the 30-second
+  // initial connection attempt entirely — the Flipper will push real
+  // credentials over UART on the first sync. Otherwise try the baked-in
+  // creds with a shorter timeout so UART processing isn't blocked for long.
+  bool have_baked_creds = (strcmp(WIFI_SSID, "YOUR_SSID_HERE") != 0);
+  if (have_baked_creds) {
+    USBSerial.println("Trying baked-in Wi-Fi credentials...");
+    wifiConnected = wifiManager.connect(g_wifiSSID.c_str(), g_wifiPass.c_str(),
+                                        8000);
+    if (wifiConnected) {
+      USBSerial.println("Wi-Fi connected!");
+      ntpSync.begin();
+      timeSynced = ntpSync.sync(NTP_SYNC_TIMEOUT_MS);
+      if (timeSynced) {
+        USBSerial.printf("Time synchronized: %lu\n", ntpSync.getUnixTime());
+      } else {
+        USBSerial.println("Time sync failed; will retry on demand");
+      }
     } else {
-      USBSerial.println("Time sync failed!");
+      USBSerial.println("Baked-in creds failed; waiting for UART config");
     }
   } else {
-    USBSerial.println("Wi-Fi connection failed!");
+    USBSerial.println("No baked-in Wi-Fi creds; waiting for UART config");
   }
 
   USBSerial.println("Setup complete. Waiting for commands...");
@@ -233,11 +237,25 @@ void sendPassPredictions() {
 void handleUpdateRequest() {
   USBSerial.println("Handling UPDATE request...");
 
-  // Check Wi-Fi
+  // Wi-Fi might still be propagating from the WIFI_PASS handler — give it
+  // one focused attempt here before we bail out. 25s lines up with the
+  // Flipper's 60s sync window.
   if (!wifiManager.isConnected()) {
-    USBSerial.println("Wi-Fi not connected");
-    uartProtocol.sendError(503, "WiFi not connected");
-    return;
+    USBSerial.println("Wi-Fi not connected; attempting reconnect for UPDATE");
+    if (g_wifiSSID.length() == 0 || g_wifiPass.length() == 0 ||
+        g_wifiSSID == String("YOUR_SSID_HERE")) {
+      uartProtocol.sendError(503, "No WiFi credentials");
+      return;
+    }
+    wifiConnected = wifiManager.connect(g_wifiSSID.c_str(),
+                                        g_wifiPass.c_str(), 25000);
+    if (!wifiConnected) {
+      uartProtocol.sendError(503, "WiFi connect failed");
+      return;
+    }
+    USBSerial.println("Wi-Fi connected on demand");
+    ntpSync.begin();
+    ntpSync.sync(NTP_SYNC_TIMEOUT_MS);
   }
 
   // Sync time first
@@ -434,21 +452,29 @@ void handleWifiSSID(const char *ssid) {
 }
 
 void handleWifiPass(const char *pass) {
-  g_wifiPass = String(pass);
-  USBSerial.println("Updated Wi-Fi Password");
+  // Skip the disconnect/reconnect dance when nothing changed. That cycle
+  // would otherwise block UART processing for several seconds on every
+  // sync and could leave Wi-Fi briefly down at exactly the moment the
+  // Flipper sends REQ UPDATE.
+  if (wifiManager.isConnected() && g_wifiPass == String(pass)) {
+    USBSerial.println("Wi-Fi creds unchanged; staying connected");
+    return;
+  }
 
-  // Attempt reconnect with new credentials
-  USBSerial.println("Reconnecting with new credentials...");
+  g_wifiPass = String(pass);
+  USBSerial.println("Updated Wi-Fi Password; reconnecting...");
   wifiManager.disconnect();
-  wifiConnected = wifiManager.connect(g_wifiSSID.c_str(), g_wifiPass.c_str());
+  // 25s — long enough for slow APs / busy networks, short enough that we
+  // don't strand the user if creds are wrong.
+  wifiConnected = wifiManager.connect(g_wifiSSID.c_str(), g_wifiPass.c_str(),
+                                      25000);
 
   if (wifiConnected) {
     USBSerial.println("Wi-Fi Connected!");
-    // Sync NTP time if connected
     ntpSync.begin();
     ntpSync.sync(NTP_SYNC_TIMEOUT_MS);
   } else {
-    USBSerial.println("Wi-Fi Connection Failed!");
+    USBSerial.println("Wi-Fi Connection Failed");
   }
 }
 
