@@ -37,6 +37,8 @@ static void (*const scene_on_enter_handlers[])(void *) = {
     sattrack_scene_settings_wifi_scan_results_on_enter,
     sattrack_scene_satellites_on_enter,
     sattrack_scene_satellites_add_custom_on_enter,
+    sattrack_scene_live_track_pick_on_enter,
+    sattrack_scene_live_track_on_enter,
     sattrack_scene_about_on_enter,
 };
 
@@ -54,6 +56,8 @@ static bool (*const scene_on_event_handlers[])(void *, SceneManagerEvent) = {
     sattrack_scene_settings_wifi_scan_results_on_event,
     sattrack_scene_satellites_on_event,
     sattrack_scene_satellites_add_custom_on_event,
+    sattrack_scene_live_track_pick_on_event,
+    sattrack_scene_live_track_on_event,
     sattrack_scene_about_on_event,
 };
 
@@ -71,6 +75,8 @@ static void (*const scene_on_exit_handlers[])(void *) = {
     sattrack_scene_settings_wifi_scan_results_on_exit,
     sattrack_scene_satellites_on_exit,
     sattrack_scene_satellites_add_custom_on_exit,
+    sattrack_scene_live_track_pick_on_exit,
+    sattrack_scene_live_track_on_exit,
     sattrack_scene_about_on_exit,
 };
 
@@ -486,12 +492,16 @@ static bool sattrack_custom_event_callback(void *context, uint32_t event) {
   return scene_manager_handle_custom_event(app->scene_manager, event);
 }
 
-// Forward declarations for the sky-chart helpers defined further down — the
-// app allocator needs them before the pass-detail scene block.
+// Forward declarations for the custom views defined further down — the app
+// allocator needs them before the corresponding scene blocks.
 typedef struct {
   SatTrackApp *app;
 } SkyChartModel;
+typedef struct {
+  SatTrackApp *app;
+} LiveTrackModel;
 static void sattrack_skychart_draw(Canvas *canvas, void *model_ptr);
+static void sattrack_live_track_draw(Canvas *canvas, void *model_ptr);
 
 static SatTrackApp *sattrack_app_alloc(void) {
   SatTrackApp *app = malloc(sizeof(SatTrackApp));
@@ -576,6 +586,17 @@ static SatTrackApp *sattrack_app_alloc(void) {
   view_dispatcher_add_view(app->view_dispatcher, SatTrackViewSkyChart,
                            app->skychart_view);
 
+  // Live-track view: same pattern; the timer (allocated lazily per-session)
+  // writes propagation results into app fields that the draw callback reads.
+  app->live_track_view = view_alloc();
+  view_allocate_model(app->live_track_view, ViewModelTypeLockFree,
+                      sizeof(LiveTrackModel));
+  with_view_model(app->live_track_view, LiveTrackModel * m, { m->app = app; },
+                  false);
+  view_set_draw_callback(app->live_track_view, sattrack_live_track_draw);
+  view_dispatcher_add_view(app->view_dispatcher, SatTrackViewLiveTrack,
+                           app->live_track_view);
+
   return app;
 }
 
@@ -583,6 +604,12 @@ static void sattrack_app_free(SatTrackApp *app) {
   furi_assert(app);
 
   sattrack_save_state(app);
+
+  if (app->live_track_timer) {
+    furi_timer_stop(app->live_track_timer);
+    furi_timer_free(app->live_track_timer);
+    app->live_track_timer = NULL;
+  }
 
   // Cleanup UART
   if (app->serial_handle) {
@@ -603,12 +630,14 @@ static void sattrack_app_free(SatTrackApp *app) {
   view_dispatcher_remove_view(app->view_dispatcher, SatTrackViewDialog);
   view_dispatcher_remove_view(app->view_dispatcher, SatTrackViewWidget);
   view_dispatcher_remove_view(app->view_dispatcher, SatTrackViewSkyChart);
+  view_dispatcher_remove_view(app->view_dispatcher, SatTrackViewLiveTrack);
 
   // Free views
   submenu_free(app->submenu);
   popup_free(app->popup);
   loading_free(app->loading);
   view_free(app->skychart_view);
+  view_free(app->live_track_view);
   text_input_free(app->text_input);
   variable_item_list_free(app->variable_item_list);
   dialog_ex_free(app->dialog);
@@ -689,6 +718,7 @@ int32_t sattrack_app(void *p) {
 
 typedef enum {
   MainMenuIndexPasses,
+  MainMenuIndexLiveTrack,
   MainMenuIndexLocation,
   MainMenuIndexSatellites,
   MainMenuIndexSync,
@@ -702,6 +732,9 @@ static void sattrack_main_menu_callback(void *context, uint32_t index) {
   switch (index) {
   case MainMenuIndexPasses:
     scene_manager_next_scene(app->scene_manager, SatTrackScenePassesList);
+    break;
+  case MainMenuIndexLiveTrack:
+    scene_manager_next_scene(app->scene_manager, SatTrackSceneLiveTrackPick);
     break;
   case MainMenuIndexLocation:
     scene_manager_next_scene(app->scene_manager, SatTrackSceneLocation);
@@ -736,6 +769,8 @@ void sattrack_scene_main_menu_on_enter(void *context) {
   }
 
   submenu_add_item(app->submenu, passes_text, MainMenuIndexPasses,
+                   sattrack_main_menu_callback, app);
+  submenu_add_item(app->submenu, "Live Track", MainMenuIndexLiveTrack,
                    sattrack_main_menu_callback, app);
   submenu_add_item(app->submenu, "Location", MainMenuIndexLocation,
                    sattrack_main_menu_callback, app);
@@ -2101,4 +2136,163 @@ bool sattrack_scene_satellites_add_custom_on_event(void *context,
 void sattrack_scene_satellites_add_custom_on_exit(void *context) {
   SatTrackApp *app = context;
   text_input_reset(app->text_input);
+}
+
+// ============================================================================
+// SCENE: Live Track — sat picker
+// ============================================================================
+
+static void sattrack_live_track_pick_callback(void *context, uint32_t index) {
+  SatTrackApp *app = context;
+  if (index >= SATTRACK_MAX_SATELLITES || !app->tle_elements_valid[index]) {
+    return;
+  }
+  app->live_track_tle_index = (uint8_t)index;
+  app->live_track_have_data = false;
+  scene_manager_next_scene(app->scene_manager, SatTrackSceneLiveTrack);
+}
+
+void sattrack_scene_live_track_pick_on_enter(void *context) {
+  SatTrackApp *app = context;
+  submenu_reset(app->submenu);
+  submenu_set_header(app->submenu, "Live Track");
+
+  uint8_t shown = 0;
+  for (uint8_t i = 0; i < app->tle_cache_count; i++) {
+    if (!app->tle_elements_valid[i]) continue;
+    submenu_add_item(app->submenu, app->tle_cache[i].name, i,
+                     sattrack_live_track_pick_callback, app);
+    shown++;
+  }
+  if (shown == 0) {
+    submenu_add_item(app->submenu, "Sync first — no TLEs", 0xFF, NULL, app);
+  }
+  view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewSubmenu);
+}
+
+bool sattrack_scene_live_track_pick_on_event(void *context,
+                                             SceneManagerEvent event) {
+  UNUSED(context);
+  UNUSED(event);
+  return false;
+}
+
+void sattrack_scene_live_track_pick_on_exit(void *context) {
+  SatTrackApp *app = context;
+  submenu_reset(app->submenu);
+}
+
+// ============================================================================
+// SCENE: Live Track — actual tracking
+// ============================================================================
+
+#define LIVE_TRACK_TICK_MS 250
+
+// Propagate the selected sat and stash the angles where the draw callback
+// can pick them up. Runs on the Furi timer task, so we go through
+// with_view_model to take the locking we'd want for any cross-thread write
+// (the model is "lock-free" — the mutate-then-commit pattern is still the
+// right way to trigger a redraw via the view dispatcher).
+static void sattrack_live_track_timer_cb(void *context) {
+  SatTrackApp *app = context;
+  if (!app->tle_elements_valid[app->live_track_tle_index]) {
+    return;
+  }
+
+  Sgp4Observer obs = {app->location.latitude, app->location.longitude,
+                      app->location.altitude};
+  uint32_t now = sattrack_now_unix(app);
+  if (now == 0) {
+    now = furi_hal_rtc_get_timestamp();
+  }
+  Sgp4LookAngles a;
+  if (sgp4_compute_now(&app->tle_elements[app->live_track_tle_index], &obs,
+                       now, &a)) {
+    app->live_track_angles = a;
+    app->live_track_have_data = true;
+  }
+  with_view_model(app->live_track_view, LiveTrackModel * m, { UNUSED(m); },
+                  true);
+}
+
+static void sattrack_live_track_draw(Canvas *canvas, void *model_ptr) {
+  LiveTrackModel *m = model_ptr;
+  SatTrackApp *app = m->app;
+
+  canvas_clear(canvas);
+  canvas_set_color(canvas, ColorBlack);
+
+  const char *name = (app->live_track_tle_index < app->tle_cache_count)
+                         ? app->tle_cache[app->live_track_tle_index].name
+                         : "?";
+
+  canvas_set_font(canvas, FontPrimary);
+  canvas_draw_str(canvas, 2, 10, name);
+
+  canvas_set_font(canvas, FontSecondary);
+
+  char buf[32];
+  if (!app->live_track_have_data) {
+    canvas_draw_str(canvas, 2, 32, "computing...");
+    return;
+  }
+
+  // Text panel on the left.
+  snprintf(buf, sizeof(buf), "Az %3d", (int)app->live_track_angles.azimuth);
+  canvas_draw_str(canvas, 2, 24, buf);
+
+  snprintf(buf, sizeof(buf), "El %3d", (int)app->live_track_angles.elevation);
+  canvas_draw_str(canvas, 2, 36, buf);
+
+  snprintf(buf, sizeof(buf), "%d km", (int)app->live_track_angles.range);
+  canvas_draw_str(canvas, 2, 48, buf);
+
+  snprintf(buf, sizeof(buf), "%+.1f km/s",
+           (double)app->live_track_angles.rangeRate);
+  canvas_draw_str(canvas, 2, 60, buf);
+
+  // Compass arrow on the right showing current azimuth direction. Below
+  // horizon: draw a hollow ring instead of an arrow.
+  const int cx = 96, cy = 32, r = 22;
+  canvas_draw_circle(canvas, cx, cy, r);
+  canvas_draw_str_aligned(canvas, cx, cy - r - 1, AlignCenter, AlignBottom, "N");
+
+  if (app->live_track_angles.elevation > 0) {
+    double az_rad = app->live_track_angles.azimuth * (M_PI / 180.0);
+    int ex = cx + (int)(r * sin(az_rad) + 0.5);
+    int ey = cy - (int)(r * cos(az_rad) + 0.5);
+    canvas_draw_line(canvas, cx, cy, ex, ey);
+    canvas_draw_disc(canvas, ex, ey, 2);
+  } else {
+    canvas_set_font(canvas, FontSecondary);
+    canvas_draw_str_aligned(canvas, cx, cy, AlignCenter, AlignCenter, "below");
+  }
+}
+
+void sattrack_scene_live_track_on_enter(void *context) {
+  SatTrackApp *app = context;
+  app->live_track_have_data = false;
+
+  if (!app->live_track_timer) {
+    app->live_track_timer = furi_timer_alloc(
+        sattrack_live_track_timer_cb, FuriTimerTypePeriodic, app);
+  }
+  // Kick once immediately so the screen isn't blank for the first tick.
+  sattrack_live_track_timer_cb(app);
+  furi_timer_start(app->live_track_timer, LIVE_TRACK_TICK_MS);
+
+  view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewLiveTrack);
+}
+
+bool sattrack_scene_live_track_on_event(void *context, SceneManagerEvent event) {
+  UNUSED(context);
+  UNUSED(event);
+  return false;
+}
+
+void sattrack_scene_live_track_on_exit(void *context) {
+  SatTrackApp *app = context;
+  if (app->live_track_timer) {
+    furi_timer_stop(app->live_track_timer);
+  }
 }

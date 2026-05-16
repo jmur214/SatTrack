@@ -47,6 +47,7 @@ typedef enum {
   SatTrackViewDialog,
   SatTrackViewWidget,
   SatTrackViewSkyChart,
+  SatTrackViewLiveTrack,
 } SatTrackView;
 
 #define SATTRACK_SKYCHART_SAMPLES 30
@@ -70,6 +71,8 @@ typedef enum {
   SatTrackSceneSettingsWifiScanResults,
   SatTrackSceneSatellites,
   SatTrackSceneSatellitesAddCustom,
+  SatTrackSceneLiveTrackPick,
+  SatTrackSceneLiveTrack,
   SatTrackSceneAbout,
   SatTrackSceneCount,
 } SatTrackScene;
@@ -144,7 +147,8 @@ typedef struct {
   VariableItemList *variable_item_list;
   DialogEx *dialog;
   Widget *widget;
-  View *skychart_view; // Custom-drawn polar sky chart for the pass detail
+  View *skychart_view;   // Custom-drawn polar sky chart for the pass detail
+  View *live_track_view; // Live "where is it now" tracking view
 
   // Data
   Location location;
@@ -175,6 +179,12 @@ typedef struct {
   bool catalog_enabled[SATTRACK_CATALOG_MAX];
   uint32_t custom_norads[SATTRACK_MAX_CUSTOM];
   uint8_t custom_count;
+
+  // Live tracking scene state.
+  FuriTimer *live_track_timer;
+  uint8_t live_track_tle_index; // Index into tle_cache[] / tle_elements[]
+  Sgp4LookAngles live_track_angles;
+  bool live_track_have_data;
 
   // UART
   FuriStreamBuffer *uart_rx_stream;
@@ -267,6 +277,15 @@ void sattrack_scene_satellites_add_custom_on_enter(void *context);
 bool sattrack_scene_satellites_add_custom_on_event(void *context,
                                                    SceneManagerEvent event);
 void sattrack_scene_satellites_add_custom_on_exit(void *context);
+
+void sattrack_scene_live_track_pick_on_enter(void *context);
+bool sattrack_scene_live_track_pick_on_event(void *context,
+                                             SceneManagerEvent event);
+void sattrack_scene_live_track_pick_on_exit(void *context);
+
+void sattrack_scene_live_track_on_enter(void *context);
+bool sattrack_scene_live_track_on_event(void *context, SceneManagerEvent event);
+void sattrack_scene_live_track_on_exit(void *context);
 
 // Utility functions
 const char *sattrack_azimuth_to_direction(float azimuth);
