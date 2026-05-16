@@ -39,6 +39,10 @@ bool timeSynced = false;
 // Observer location (default to Chicago - will be updated from Flipper)
 ObserverLocation observerLocation = {41.8781, -87.6298, 180.0};
 
+// Wi-Fi Credentials (runtime configurable)
+String g_wifiSSID = WIFI_SSID;
+String g_wifiPass = WIFI_PASSWORD;
+
 // Cached TLE data
 struct CachedTLE {
   TLEData data;
@@ -53,6 +57,9 @@ void handleTimeRequest();
 void handleTLERequest(const char *sat_id);
 void handleGeoRequest();
 void handleLocationUpdate(double lat, double lon, double alt);
+void handleWifiSSID(const char *ssid);
+void handleWifiPass(const char *pass);
+void handleScanRequest();
 void sendPassPredictions();
 
 void setup() {
@@ -82,10 +89,13 @@ void setup() {
   uartProtocol.onTLERequest(handleTLERequest);
   uartProtocol.onGeoRequest(handleGeoRequest);
   uartProtocol.onLocationUpdate(handleLocationUpdate);
+  uartProtocol.onWifiSSID(handleWifiSSID);
+  uartProtocol.onWifiPass(handleWifiPass);
+  uartProtocol.onScanRequest(handleScanRequest);
 
   // Connect to Wi-Fi
   USBSerial.println("Connecting to Wi-Fi...");
-  wifiConnected = wifiManager.begin();
+  wifiConnected = wifiManager.connect(g_wifiSSID.c_str(), g_wifiPass.c_str());
 
   if (wifiConnected) {
     USBSerial.println("Wi-Fi connected!");
@@ -108,16 +118,27 @@ void setup() {
 }
 
 void loop() {
-  // Process incoming UART commands
   uartProtocol.processCommands();
 
-  // Check Wi-Fi connection
-  if (wifiConnected && !wifiManager.isConnected()) {
-    USBSerial.println("Wi-Fi disconnected, reconnecting...");
-    wifiConnected = wifiManager.begin();
+  // Periodic Wi-Fi health check. Retries every 30s whether we were ever
+  // connected or not, so a transient AP outage at boot doesn't lock us out.
+  static uint32_t lastWifiCheck = 0;
+  uint32_t now = millis();
+  if (now - lastWifiCheck >= 30000) {
+    lastWifiCheck = now;
+    if (wifiManager.isConnected()) {
+      wifiConnected = true;
+    } else {
+      USBSerial.println("Wi-Fi not connected; attempting reconnect...");
+      wifiConnected = wifiManager.connect(g_wifiSSID.c_str(),
+                                          g_wifiPass.c_str(), 10000);
+      if (wifiConnected && !timeSynced) {
+        ntpSync.begin();
+        timeSynced = ntpSync.sync(NTP_SYNC_TIMEOUT_MS);
+      }
+    }
   }
 
-  // Small delay to prevent busy loop
   delay(10);
 }
 
@@ -358,4 +379,52 @@ void handleLocationUpdate(double lat, double lon, double alt) {
   observerLocation.longitude = lon;
   observerLocation.altitude = alt;
   USBSerial.printf("Updated location to: %.4f, %.4f, %.1f\n", lat, lon, alt);
+}
+
+void handleWifiSSID(const char *ssid) {
+  g_wifiSSID = String(ssid);
+  USBSerial.printf("Updated Wi-Fi SSID: %s\n", ssid);
+}
+
+void handleWifiPass(const char *pass) {
+  g_wifiPass = String(pass);
+  USBSerial.println("Updated Wi-Fi Password");
+
+  // Attempt reconnect with new credentials
+  USBSerial.println("Reconnecting with new credentials...");
+  wifiManager.disconnect();
+  wifiConnected = wifiManager.connect(g_wifiSSID.c_str(), g_wifiPass.c_str());
+
+  if (wifiConnected) {
+    USBSerial.println("Wi-Fi Connected!");
+    // Sync NTP time if connected
+    ntpSync.begin();
+    ntpSync.sync(NTP_SYNC_TIMEOUT_MS);
+  } else {
+    USBSerial.println("Wi-Fi Connection Failed!");
+  }
+}
+
+void handleScanRequest() {
+  USBSerial.println("Handling SCAN request...");
+
+  // Scan can be done even if not connected, but mode must be STA (WiFiManager
+  // sets it)
+
+  String ssids[15];
+  int32_t rssis[15];
+
+  // Limit to 15 to avoid memory issues if any
+  int count = wifiManager.scanNetworks(ssids, rssis, 15);
+
+  USBSerial.printf("Scanned %d networks\n", count);
+
+  for (int i = 0; i < count; i++) {
+    if (ssids[i].length() == 0)
+      continue;
+    uartProtocol.sendNetwork(ssids[i].c_str(), rssis[i]);
+    delay(20);
+  }
+
+  uartProtocol.sendDone();
 }

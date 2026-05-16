@@ -56,7 +56,10 @@ int WiFiManager::getRSSI() { return WiFi.RSSI(); }
 
 String WiFiManager::getIP() { return WiFi.localIP().toString(); }
 
-int WiFiManager::scanNetworks(String *bssids, int32_t *rssis, int max_results) {
+int WiFiManager::scanNetworks(String *ssids, int32_t *rssis, int max_results) {
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  delay(100);
   int n = WiFi.scanNetworks();
 
   if (n <= 0) {
@@ -66,7 +69,7 @@ int WiFiManager::scanNetworks(String *bssids, int32_t *rssis, int max_results) {
   int count = min(n, max_results);
 
   for (int i = 0; i < count; i++) {
-    bssids[i] = WiFi.BSSIDstr(i);
+    ssids[i] = WiFi.SSID(i);
     rssis[i] = WiFi.RSSI(i);
   }
 

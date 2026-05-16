@@ -19,24 +19,48 @@
 
 // Scene manager handlers table
 static void (*const scene_on_enter_handlers[])(void *) = {
-    sattrack_scene_main_menu_on_enter,     sattrack_scene_passes_list_on_enter,
-    sattrack_scene_pass_detail_on_enter,   sattrack_scene_location_on_enter,
-    sattrack_scene_location_edit_on_enter, sattrack_scene_sync_on_enter,
-    sattrack_scene_settings_on_enter,      sattrack_scene_about_on_enter,
+    sattrack_scene_main_menu_on_enter,
+    sattrack_scene_passes_list_on_enter,
+    sattrack_scene_pass_detail_on_enter,
+    sattrack_scene_location_on_enter,
+    sattrack_scene_location_edit_on_enter,
+    sattrack_scene_sync_on_enter,
+    sattrack_scene_settings_on_enter,
+    sattrack_scene_settings_wifi_ssid_on_enter,
+    sattrack_scene_settings_wifi_pass_on_enter,
+    sattrack_scene_settings_wifi_scan_on_enter,
+    sattrack_scene_settings_wifi_scan_results_on_enter,
+    sattrack_scene_about_on_enter,
 };
 
 static bool (*const scene_on_event_handlers[])(void *, SceneManagerEvent) = {
-    sattrack_scene_main_menu_on_event,     sattrack_scene_passes_list_on_event,
-    sattrack_scene_pass_detail_on_event,   sattrack_scene_location_on_event,
-    sattrack_scene_location_edit_on_event, sattrack_scene_sync_on_event,
-    sattrack_scene_settings_on_event,      sattrack_scene_about_on_event,
+    sattrack_scene_main_menu_on_event,
+    sattrack_scene_passes_list_on_event,
+    sattrack_scene_pass_detail_on_event,
+    sattrack_scene_location_on_event,
+    sattrack_scene_location_edit_on_event,
+    sattrack_scene_sync_on_event,
+    sattrack_scene_settings_on_event,
+    sattrack_scene_settings_wifi_ssid_on_event,
+    sattrack_scene_settings_wifi_pass_on_event,
+    sattrack_scene_settings_wifi_scan_on_event,
+    sattrack_scene_settings_wifi_scan_results_on_event,
+    sattrack_scene_about_on_event,
 };
 
 static void (*const scene_on_exit_handlers[])(void *) = {
-    sattrack_scene_main_menu_on_exit,     sattrack_scene_passes_list_on_exit,
-    sattrack_scene_pass_detail_on_exit,   sattrack_scene_location_on_exit,
-    sattrack_scene_location_edit_on_exit, sattrack_scene_sync_on_exit,
-    sattrack_scene_settings_on_exit,      sattrack_scene_about_on_exit,
+    sattrack_scene_main_menu_on_exit,
+    sattrack_scene_passes_list_on_exit,
+    sattrack_scene_pass_detail_on_exit,
+    sattrack_scene_location_on_exit,
+    sattrack_scene_location_edit_on_exit,
+    sattrack_scene_sync_on_exit,
+    sattrack_scene_settings_on_exit,
+    sattrack_scene_settings_wifi_ssid_on_exit,
+    sattrack_scene_settings_wifi_pass_on_exit,
+    sattrack_scene_settings_wifi_scan_on_exit,
+    sattrack_scene_settings_wifi_scan_results_on_exit,
+    sattrack_scene_about_on_exit,
 };
 
 static const SceneManagerHandlers scene_handlers = {
@@ -45,6 +69,123 @@ static const SceneManagerHandlers scene_handlers = {
     .on_exit_handlers = scene_on_exit_handlers,
     .scene_num = SatTrackSceneCount,
 };
+
+// ============================================================================
+// Notification sequences
+// ============================================================================
+// Custom sequences so the Sound and Vibration settings can be toggled
+// independently. `sequence_success` (sound+vibro+LED) is reused when both are
+// on, `sequence_single_vibro` for vibro-only, and we build sound-only and
+// LED-only sequences inline.
+static const NotificationSequence sequence_sattrack_sound_only = {
+    &message_display_backlight_on,
+    &message_blue_255,
+    &message_note_c5,
+    &message_delay_100,
+    &message_note_e5,
+    &message_delay_100,
+    &message_note_g5,
+    &message_delay_250,
+    &message_sound_off,
+    &message_blue_0,
+    NULL,
+};
+
+static const NotificationSequence sequence_sattrack_visual_only = {
+    &message_display_backlight_on,
+    &message_blue_255,
+    &message_delay_250,
+    &message_blue_0,
+    &message_delay_100,
+    &message_blue_255,
+    &message_delay_250,
+    &message_blue_0,
+    NULL,
+};
+
+// ============================================================================
+// Persisted state (settings + location + Wi-Fi credentials)
+// ============================================================================
+#define SATTRACK_STATE_MAGIC 0x53415431u // 'SAT1'
+#define SATTRACK_STATE_VERSION 1u
+
+typedef struct {
+  uint32_t magic;
+  uint32_t version;
+  SatTrackSettings settings;
+  Location location;
+} SatTrackPersisted;
+
+static void sattrack_save_state(SatTrackApp *app) {
+  Storage *storage = furi_record_open(RECORD_STORAGE);
+  storage_simply_mkdir(storage, SATTRACK_DATA_DIR);
+
+  File *file = storage_file_alloc(storage);
+  if (storage_file_open(file, SATTRACK_SETTINGS_FILE, FSAM_WRITE,
+                        FSOM_CREATE_ALWAYS)) {
+    SatTrackPersisted blob = {
+        .magic = SATTRACK_STATE_MAGIC,
+        .version = SATTRACK_STATE_VERSION,
+        .settings = app->settings,
+        .location = app->location,
+    };
+    storage_file_write(file, &blob, sizeof(blob));
+    storage_file_close(file);
+  } else {
+    FURI_LOG_W(TAG, "Could not open settings file for write");
+  }
+  storage_file_free(file);
+  furi_record_close(RECORD_STORAGE);
+}
+
+static void sattrack_load_state(SatTrackApp *app) {
+  Storage *storage = furi_record_open(RECORD_STORAGE);
+  File *file = storage_file_alloc(storage);
+  if (storage_file_open(file, SATTRACK_SETTINGS_FILE, FSAM_READ,
+                        FSOM_OPEN_EXISTING)) {
+    SatTrackPersisted blob;
+    uint16_t read = storage_file_read(file, &blob, sizeof(blob));
+    if (read == sizeof(blob) && blob.magic == SATTRACK_STATE_MAGIC &&
+        blob.version == SATTRACK_STATE_VERSION) {
+      app->settings = blob.settings;
+      app->location = blob.location;
+      FURI_LOG_I(TAG, "Loaded persisted state");
+    } else {
+      FURI_LOG_W(TAG, "Settings file present but invalid; ignoring");
+    }
+    storage_file_close(file);
+  }
+  storage_file_free(file);
+  furi_record_close(RECORD_STORAGE);
+}
+
+// Fire the configured alert sequence honoring the user's sound/vibration
+// toggles. Has no effect if notifications are disabled.
+static void sattrack_fire_alert(SatTrackApp *app) {
+  if (!app->settings.notifications_enabled) {
+    return;
+  }
+  bool sound = app->settings.sound_enabled;
+  bool vibro = app->settings.vibro_enabled;
+  if (sound && vibro) {
+    notification_message(app->notifications, &sequence_success);
+  } else if (sound) {
+    notification_message(app->notifications, &sequence_sattrack_sound_only);
+  } else if (vibro) {
+    notification_message(app->notifications, &sequence_single_vibro);
+  } else {
+    notification_message(app->notifications, &sequence_sattrack_visual_only);
+  }
+}
+
+// Effective current Unix time given the last sync moment and the elapsed
+// ticks since then. Returns 0 if we never had a real time reference.
+static uint32_t sattrack_now_unix(const SatTrackApp *app) {
+  if (app->last_sync_time == 0) {
+    return 0;
+  }
+  return app->last_sync_time + app->elapsed_seconds;
+}
 
 static void sattrack_init_defaults(SatTrackApp *app) {
   // Default location (Chicago area as example)
@@ -60,6 +201,8 @@ static void sattrack_init_defaults(SatTrackApp *app) {
   app->settings.notifications_enabled = true;
   app->settings.sound_enabled = true;
   app->settings.vibro_enabled = true;
+  memset(app->settings.wifi_ssid, 0, sizeof(app->settings.wifi_ssid));
+  memset(app->settings.wifi_pass, 0, sizeof(app->settings.wifi_pass));
 
   // Initialize satellites
   app->satellite_count = 3;
@@ -127,54 +270,43 @@ static bool sattrack_uart_read_line(SatTrackApp *app, char *buffer, size_t size,
   return true;
 }
 
-// Generate demo passes based on ticks (always works)
+// Generate demo passes (stored as absolute Unix epochs, matching the real
+// sync path). Used when no ESP32 is connected so the UI is still walkable.
 static void sattrack_generate_demo_passes(SatTrackApp *app) {
-  // Store the tick when we synced
+  uint32_t now = furi_hal_rtc_get_timestamp();
+  app->last_sync_time = now;
   app->sync_tick = furi_get_tick();
-
+  app->elapsed_seconds = 0;
   app->pass_count = 0;
 
-  // ISS pass 1 - about 45 minutes from now (in seconds offset)
-  strncpy(app->passes[0].sat_name, "ISS", 24);
-  app->passes[0].aos_time = 2700; // seconds from sync
-  app->passes[0].los_time = 3060; // 6 min duration
-  app->passes[0].max_elevation = 72.0f;
-  app->passes[0].aos_azimuth = 315.0f; // NW
-  app->passes[0].los_azimuth = 135.0f; // SE
-  app->passes[0].valid = true;
-  app->pass_count++;
+  struct {
+    const char *name;
+    uint32_t aos_offset;
+    uint32_t duration;
+    float max_el;
+    float aos_az;
+    float los_az;
+  } demo[] = {
+      {"ISS", 2700, 360, 72.0f, 315.0f, 135.0f},      // 45 min, NW->SE
+      {"ISS", 7200, 360, 45.0f, 225.0f, 45.0f},       // 2h,    SW->NE
+      {"Tiangong", 12600, 300, 58.0f, 270.0f, 90.0f}, // 3.5h,  W->E
+      {"Hubble", 18000, 240, 32.0f, 180.0f, 0.0f},    // 5h,    S->N
+  };
 
-  // ISS pass 2 - about 2 hours from now
-  strncpy(app->passes[1].sat_name, "ISS", 24);
-  app->passes[1].aos_time = 7200; // 2 hours
-  app->passes[1].los_time = 7560; // 6 min
-  app->passes[1].max_elevation = 45.0f;
-  app->passes[1].aos_azimuth = 225.0f; // SW
-  app->passes[1].los_azimuth = 45.0f;  // NE
-  app->passes[1].valid = true;
-  app->pass_count++;
-
-  // Tiangong pass - about 3.5 hours from now
-  strncpy(app->passes[2].sat_name, "Tiangong", 24);
-  app->passes[2].aos_time = 12600; // 3.5 hours
-  app->passes[2].los_time = 12900; // 5 min
-  app->passes[2].max_elevation = 58.0f;
-  app->passes[2].aos_azimuth = 270.0f; // W
-  app->passes[2].los_azimuth = 90.0f;  // E
-  app->passes[2].valid = true;
-  app->pass_count++;
-
-  // HST pass - about 5 hours from now
-  strncpy(app->passes[3].sat_name, "Hubble", 24);
-  app->passes[3].aos_time = 18000; // 5 hours
-  app->passes[3].los_time = 18240; // 4 min
-  app->passes[3].max_elevation = 32.0f;
-  app->passes[3].aos_azimuth = 180.0f; // S
-  app->passes[3].los_azimuth = 0.0f;   // N
-  app->passes[3].valid = true;
-  app->pass_count++;
-
-  app->last_sync_time = furi_hal_rtc_get_timestamp();
+  for (size_t i = 0; i < sizeof(demo) / sizeof(demo[0]) &&
+                     app->pass_count < SATTRACK_MAX_PASSES;
+       i++) {
+    SatellitePass *p = &app->passes[app->pass_count++];
+    strncpy(p->sat_name, demo[i].name, sizeof(p->sat_name) - 1);
+    p->sat_name[sizeof(p->sat_name) - 1] = '\0';
+    p->aos_time = now + demo[i].aos_offset;
+    p->los_time = p->aos_time + demo[i].duration;
+    p->max_elevation = demo[i].max_el;
+    p->aos_azimuth = demo[i].aos_az;
+    p->los_azimuth = demo[i].los_az;
+    p->valid = true;
+    p->notified = false;
+  }
 }
 
 // Navigation callbacks
@@ -187,38 +319,35 @@ static bool sattrack_navigation_event_callback(void *context) {
 static void sattrack_tick_event_callback(void *context) {
   furi_assert(context);
   SatTrackApp *app = context;
-  // Calculate elapsed seconds since sync using ticks (1000 ticks per second)
+
   if (app->sync_tick > 0) {
     app->elapsed_seconds = (furi_get_tick() - app->sync_tick) / 1000;
+  }
 
-    // Check for active passes and notify
-    if (app->settings.notifications_enabled) {
-      for (int i = 0; i < app->pass_count; i++) {
-        SatellitePass *pass = &app->passes[i];
-        if (pass->valid && !pass->notified) {
-          // If pass is active
-          if (app->elapsed_seconds >= pass->aos_time &&
-              app->elapsed_seconds < pass->los_time) {
-            // Trigger notification
-            if (app->settings.sound_enabled) {
-              notification_message(app->notifications, &sequence_success);
-            }
-            if (app->settings.vibro_enabled) {
-              // Use standard success vibration if sound is off, or just rely on
-              // success
-              if (!app->settings.sound_enabled) {
-                notification_message(app->notifications, &sequence_success);
-                // Note: sequence_success vibrates too usually.
-              }
-            }
-
-            pass->notified = true;
-            FURI_LOG_I(TAG, "Notifying pass: %s", pass->sat_name);
-          }
-        }
+  // Pre-pass alert: fire once per pass when we enter the lead-time window
+  // (and haven't already alerted for it). Requires a real time reference;
+  // demo-mode passes use RTC time and still work.
+  uint32_t now = sattrack_now_unix(app);
+  if (now != 0) {
+    uint32_t lead_seconds = app->settings.lead_time_min * 60u;
+    for (uint8_t i = 0; i < app->pass_count; i++) {
+      SatellitePass *pass = &app->passes[i];
+      if (!pass->valid || pass->notified) {
+        continue;
+      }
+      if (now >= pass->los_time) {
+        // Pass is in the past; mark notified so we never alert for it.
+        pass->notified = true;
+        continue;
+      }
+      if (now + lead_seconds >= pass->aos_time) {
+        sattrack_fire_alert(app);
+        pass->notified = true;
+        FURI_LOG_I(TAG, "Pre-pass alert: %s", pass->sat_name);
       }
     }
   }
+
   scene_manager_handle_tick_event(app->scene_manager);
 }
 
@@ -233,6 +362,7 @@ static SatTrackApp *sattrack_app_alloc(void) {
   memset(app, 0, sizeof(SatTrackApp));
 
   sattrack_init_defaults(app);
+  sattrack_load_state(app);
 
   // Open services
   app->gui = furi_record_open(RECORD_GUI);
@@ -304,6 +434,8 @@ static SatTrackApp *sattrack_app_alloc(void) {
 
 static void sattrack_app_free(SatTrackApp *app) {
   furi_assert(app);
+
+  sattrack_save_state(app);
 
   // Cleanup UART
   if (app->serial_handle) {
@@ -479,44 +611,78 @@ void sattrack_scene_main_menu_on_exit(void *context) {
 // SCENE: Passes List
 // ============================================================================
 
+// Sentinel index for "no passes -> go to sync" prompt
+#define PASSES_LIST_SYNC_NOW_INDEX 0xFE
+
 static void sattrack_passes_list_callback(void *context, uint32_t index) {
   SatTrackApp *app = context;
+  if (index == PASSES_LIST_SYNC_NOW_INDEX) {
+    scene_manager_next_scene(app->scene_manager, SatTrackSceneSync);
+    return;
+  }
+  if (index >= app->pass_count) {
+    return;
+  }
   app->selected_pass = (uint8_t)index;
   scene_manager_next_scene(app->scene_manager, SatTrackScenePassDetail);
 }
 
-void sattrack_scene_passes_list_on_enter(void *context) {
-  SatTrackApp *app = context;
+// Format one passes-list line for pass[i]. Returns whether the pass should be
+// shown at all (false = skip; pass already fully in the past).
+static bool sattrack_format_pass_list_item(SatTrackApp *app, uint8_t i,
+                                           char *out, size_t out_size) {
+  SatellitePass *pass = &app->passes[i];
+  uint32_t now = sattrack_now_unix(app);
 
+  if (now != 0 && now >= pass->los_time) {
+    return false; // past
+  }
+
+  if (now != 0 && now >= pass->aos_time) {
+    snprintf(out, out_size, "%s NOW (%d deg)", pass->sat_name,
+             (int)pass->max_elevation);
+    return true;
+  }
+
+  uint32_t time_until = 0;
+  if (now != 0 && pass->aos_time > now) {
+    time_until = pass->aos_time - now;
+  }
+  char countdown[16];
+  sattrack_format_countdown(time_until, countdown, sizeof(countdown));
+  snprintf(out, out_size, "%s in %s (%d deg)", pass->sat_name, countdown,
+           (int)pass->max_elevation);
+  return true;
+}
+
+static void sattrack_passes_list_populate(SatTrackApp *app) {
   submenu_reset(app->submenu);
   submenu_set_header(app->submenu, "Upcoming Passes");
 
-  if (app->pass_count == 0) {
-    submenu_add_item(app->submenu, "[No passes yet]", 0, NULL, NULL);
-    submenu_add_item(app->submenu, "-> Go to Sync Now", 1, NULL, NULL);
-  } else {
+  uint8_t shown = 0;
+  if (app->pass_count > 0) {
     for (uint8_t i = 0; i < app->pass_count && i < SATTRACK_MAX_PASSES; i++) {
-      SatellitePass *pass = &app->passes[i];
-
       char item_text[48];
-      uint32_t time_until = 0;
-      // aos_time is now seconds from sync, elapsed_seconds is how long since
-      // sync
-      if (pass->aos_time > app->elapsed_seconds) {
-        time_until = pass->aos_time - app->elapsed_seconds;
+      if (!sattrack_format_pass_list_item(app, i, item_text,
+                                          sizeof(item_text))) {
+        continue;
       }
-
-      char countdown[16];
-      sattrack_format_countdown(time_until, countdown, sizeof(countdown));
-
-      snprintf(item_text, sizeof(item_text), "%s in %s (%d deg)",
-               pass->sat_name, countdown, (int)pass->max_elevation);
-
       submenu_add_item(app->submenu, item_text, i,
                        sattrack_passes_list_callback, app);
+      shown++;
     }
   }
 
+  if (shown == 0) {
+    submenu_add_item(app->submenu, "No passes yet", 0xFF, NULL, app);
+    submenu_add_item(app->submenu, "Sync Now", PASSES_LIST_SYNC_NOW_INDEX,
+                     sattrack_passes_list_callback, app);
+  }
+}
+
+void sattrack_scene_passes_list_on_enter(void *context) {
+  SatTrackApp *app = context;
+  sattrack_passes_list_populate(app);
   view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewSubmenu);
 }
 
@@ -525,35 +691,9 @@ bool sattrack_scene_passes_list_on_event(void *context,
   SatTrackApp *app = context;
 
   if (event.type == SceneManagerEventTypeTick) {
-    // Refresh the list to update countdowns, but preserve selection
     if (app->pass_count > 0) {
-      // Get current selection before reset
       uint32_t selected_idx = submenu_get_selected_item(app->submenu);
-
-      submenu_reset(app->submenu);
-      submenu_set_header(app->submenu, "Upcoming Passes");
-
-      for (uint8_t i = 0; i < app->pass_count && i < SATTRACK_MAX_PASSES; i++) {
-        SatellitePass *pass = &app->passes[i];
-
-        char item_text[48];
-        uint32_t time_until = 0;
-        // aos_time is seconds from sync, elapsed_seconds is how long since sync
-        if (pass->aos_time > app->elapsed_seconds) {
-          time_until = pass->aos_time - app->elapsed_seconds;
-        }
-
-        char countdown[16];
-        sattrack_format_countdown(time_until, countdown, sizeof(countdown));
-
-        snprintf(item_text, sizeof(item_text), "%s in %s (%d deg)",
-                 pass->sat_name, countdown, (int)pass->max_elevation);
-
-        submenu_add_item(app->submenu, item_text, i,
-                         sattrack_passes_list_callback, app);
-      }
-
-      // Restore selection
+      sattrack_passes_list_populate(app);
       submenu_set_selected_item(app->submenu, selected_idx);
     }
     return true;
@@ -571,14 +711,13 @@ void sattrack_scene_passes_list_on_exit(void *context) {
 // SCENE: Pass Detail
 // ============================================================================
 
-void sattrack_scene_pass_detail_on_enter(void *context) {
-  SatTrackApp *app = context;
+// Reusable buffer so the popup-text pointer remains valid across redraws.
+static char g_pass_detail_text[192];
 
+static void sattrack_pass_detail_render(SatTrackApp *app) {
   if (app->selected_pass >= app->pass_count) {
-    scene_manager_previous_scene(app->scene_manager);
     return;
   }
-
   SatellitePass *pass = &app->passes[app->selected_pass];
 
   char time_aos[8], time_los[8];
@@ -590,37 +729,66 @@ void sattrack_scene_pass_detail_on_enter(void *context) {
     duration = (pass->los_time - pass->aos_time) / 60;
   }
 
-  uint32_t time_until = 0;
-  if (pass->aos_time > app->elapsed_seconds) {
-    time_until = pass->aos_time - app->elapsed_seconds;
+  uint32_t now = sattrack_now_unix(app);
+  char status[24];
+  if (now != 0 && now >= pass->los_time) {
+    snprintf(status, sizeof(status), "Past");
+  } else if (now != 0 && now >= pass->aos_time) {
+    snprintf(status, sizeof(status), "NOW");
+  } else {
+    // Show second-granularity countdown in the detail view so liveness is
+    // obvious; the list view stays coarser to avoid clutter.
+    uint32_t t = (now != 0) ? (pass->aos_time - now) : 0;
+    uint32_t hh = t / 3600;
+    uint32_t mm = (t % 3600) / 60;
+    uint32_t ss = t % 60;
+    if (hh > 0) {
+      snprintf(status, sizeof(status), "%luh %lum %lus", (unsigned long)hh,
+               (unsigned long)mm, (unsigned long)ss);
+    } else if (mm > 0) {
+      snprintf(status, sizeof(status), "%lum %lus", (unsigned long)mm,
+               (unsigned long)ss);
+    } else {
+      snprintf(status, sizeof(status), "%lus", (unsigned long)ss);
+    }
   }
-  char countdown[16];
-  sattrack_format_countdown(time_until, countdown, sizeof(countdown));
 
-  char detail[160];
-  snprintf(detail, sizeof(detail),
+  snprintf(g_pass_detail_text, sizeof(g_pass_detail_text),
            "In: %s\n"
            "Rise: %s (%s)\n"
            "Set:  %s (%s)\n"
            "Max: %d deg  Dur: %lu min",
-           countdown, time_aos,
-           sattrack_azimuth_to_direction(pass->aos_azimuth), time_los,
-           sattrack_azimuth_to_direction(pass->los_azimuth),
+           status, time_aos, sattrack_azimuth_to_direction(pass->aos_azimuth),
+           time_los, sattrack_azimuth_to_direction(pass->los_azimuth),
            (int)pass->max_elevation, (unsigned long)duration);
 
-  popup_reset(app->popup);
   popup_set_header(app->popup, pass->sat_name, 64, 3, AlignCenter, AlignTop);
-  popup_set_text(app->popup, detail, 64, 18, AlignCenter, AlignTop);
+  popup_set_text(app->popup, g_pass_detail_text, 64, 18, AlignCenter, AlignTop);
+}
+
+void sattrack_scene_pass_detail_on_enter(void *context) {
+  SatTrackApp *app = context;
+
+  if (app->selected_pass >= app->pass_count) {
+    scene_manager_previous_scene(app->scene_manager);
+    return;
+  }
+
+  popup_reset(app->popup);
   popup_set_timeout(app->popup, 0);
   popup_disable_timeout(app->popup);
+  sattrack_pass_detail_render(app);
 
   view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewPopup);
 }
 
 bool sattrack_scene_pass_detail_on_event(void *context,
                                          SceneManagerEvent event) {
-  UNUSED(context);
-  UNUSED(event);
+  SatTrackApp *app = context;
+  if (event.type == SceneManagerEventTypeTick) {
+    sattrack_pass_detail_render(app);
+    return true;
+  }
   return false;
 }
 
@@ -705,14 +873,19 @@ static void sattrack_location_edit_callback(void *context) {
   float value = (float)strtod(app->text_buffer, NULL);
 
   if (field == LocationIndexLatitude) {
-    app->location.latitude = value;
+    if (value >= -90.0f && value <= 90.0f) {
+      app->location.latitude = value;
+    }
   } else if (field == LocationIndexLongitude) {
-    app->location.longitude = value;
+    if (value >= -180.0f && value <= 180.0f) {
+      app->location.longitude = value;
+    }
   } else if (field == LocationIndexAltitude) {
     app->location.altitude = value;
   }
 
   app->location.valid = true;
+  sattrack_save_state(app);
   scene_manager_previous_scene(app->scene_manager);
 }
 
@@ -773,9 +946,12 @@ static int32_t sync_worker_thread(void *context) {
   ctx->esp32_responded = false;
   ctx->synced_time = 0;
 
+  // Wipe any previous passes so we don't blend old and new data.
+  app->pass_count = 0;
+
   if (!app->serial_handle) {
-    // No UART - generate demo passes
     sattrack_generate_demo_passes(app);
+    app->last_sync_real = false;
     ctx->success = true;
     furi_delay_ms(1500);
     view_dispatcher_send_custom_event(app->view_dispatcher,
@@ -783,25 +959,36 @@ static int32_t sync_worker_thread(void *context) {
     return 0;
   }
 
-  // Try to communicate with ESP32
   char line[256];
 
-  // Send location if valid
   if (app->location.valid) {
     char loc_cmd[64];
     snprintf(loc_cmd, sizeof(loc_cmd), "LOC %.4f %.4f %.1f",
              (double)app->location.latitude, (double)app->location.longitude,
              (double)app->location.altitude);
     sattrack_uart_send(app, loc_cmd);
-    furi_delay_ms(100); // Give ESP32 time to process
+    furi_delay_ms(100);
   }
 
-  // Send update request
+  if (strlen(app->settings.wifi_ssid) > 0) {
+    char wifi_cmd[64];
+    snprintf(wifi_cmd, sizeof(wifi_cmd), "WIFI_SSID %s",
+             app->settings.wifi_ssid);
+    sattrack_uart_send(app, wifi_cmd);
+    furi_delay_ms(50);
+  }
+  if (strlen(app->settings.wifi_pass) > 0) {
+    char wifi_cmd[96];
+    snprintf(wifi_cmd, sizeof(wifi_cmd), "WIFI_PASS %s",
+             app->settings.wifi_pass);
+    sattrack_uart_send(app, wifi_cmd);
+    furi_delay_ms(50);
+  }
+
   sattrack_uart_send(app, "REQ UPDATE");
 
-  // Wait for responses
   uint32_t start = furi_get_tick();
-  while (furi_get_tick() - start < 15000) { // 15 second timeout for TLE fetch
+  while (furi_get_tick() - start < 30000) { // up to 30s for TLE fetch
     if (sattrack_uart_read_line(app, line, sizeof(line), 500)) {
       FURI_LOG_I(TAG, "ESP32: %s", line);
 
@@ -809,71 +996,56 @@ static int32_t sync_worker_thread(void *context) {
         ctx->synced_time = (uint32_t)strtoul(line + 5, NULL, 10);
         ctx->esp32_responded = true;
       } else if (strncmp(line, "PASS ", 5) == 0) {
-        FURI_LOG_I(TAG, "Parsing PASS line: '%s'", line);
-
-        // Parse: PASS <name> <aos_time> <los_time> <max_el> <aos_az> <los_az>
-        if (app->pass_count < SATTRACK_MAX_PASSES) {
-          char name[32];
-          uint32_t aos = 0, los = 0;
-          float maxEl = 0.0f, aosAz = 0.0f, losAz = 0.0f;
-
-          // Manual parsing to avoid sscanf issues
-          char *ptr = line + 5; // Skip "PASS "
-
-          // 1. Name
-          char *next_space = strchr(ptr, ' ');
-          if (next_space) {
-            size_t name_len = next_space - ptr;
-            if (name_len > 24)
-              name_len = 24;
-            strncpy(name, ptr, name_len);
-            name[name_len] = '\0';
-            ptr = next_space + 1;
-
-            // 2. AOS
-            aos = strtoul(ptr, &ptr, 10);
-
-            // 3. LOS
-            los = strtoul(ptr, &ptr, 10);
-
-            // 4. Max El
-            maxEl = strtof(ptr, &ptr);
-
-            // 5. AOS Az
-            aosAz = strtof(ptr, &ptr);
-
-            // 6. LOS Az
-            losAz = strtof(ptr, NULL);
-
-            SatellitePass *pass = &app->passes[app->pass_count];
-            strncpy(pass->sat_name, name, 24);
-
-            // Store as seconds from now
-            if (ctx->synced_time > 0 && aos > ctx->synced_time) {
-              pass->aos_time = aos - ctx->synced_time;
-              pass->los_time = los - ctx->synced_time;
-            } else {
-              pass->aos_time = aos; // Fallback if time drift
-              pass->los_time = los;
-            }
-            pass->max_elevation = maxEl;
-            pass->aos_azimuth = aosAz;
-            pass->los_azimuth = losAz;
-            pass->valid = true;
-            pass->notified = false; // Initialize
-            app->pass_count++;
-            ctx->esp32_responded = true;
-            FURI_LOG_I(TAG, "Parsed Name: %s AOS: %lu", name, pass->aos_time);
-          } else {
-            FURI_LOG_E(TAG, "Failed to find space in PASS line");
-          }
+        if (app->pass_count >= SATTRACK_MAX_PASSES) {
+          continue;
         }
+        // PASS <name> <aos_unix> <los_unix> <max_el> <aos_az> <los_az>
+        char *ptr = line + 5;
+        char *next_space = strchr(ptr, ' ');
+        if (!next_space) {
+          FURI_LOG_W(TAG, "Malformed PASS line: %s", line);
+          continue;
+        }
+
+        size_t name_len = next_space - ptr;
+        if (name_len >= sizeof(((SatellitePass *)0)->sat_name)) {
+          name_len = sizeof(((SatellitePass *)0)->sat_name) - 1;
+        }
+
+        SatellitePass *pass = &app->passes[app->pass_count];
+        memset(pass, 0, sizeof(*pass));
+        strncpy(pass->sat_name, ptr, name_len);
+        pass->sat_name[name_len] = '\0';
+        ptr = next_space + 1;
+
+        pass->aos_time = (uint32_t)strtoul(ptr, &ptr, 10);
+        pass->los_time = (uint32_t)strtoul(ptr, &ptr, 10);
+        pass->max_elevation = strtof(ptr, &ptr);
+        pass->aos_azimuth = strtof(ptr, &ptr);
+        pass->los_azimuth = strtof(ptr, NULL);
+
+        // Honor the user-configured minimum elevation. The ESP32 already
+        // applies a 10 deg floor; raising it above that drops faint passes
+        // here instead of round-tripping a setting to the board.
+        if (pass->max_elevation < app->settings.min_elevation) {
+          FURI_LOG_I(TAG, "Skipping low pass: %.*s max=%.1f < %.1f",
+                     (int)name_len, line + 5, (double)pass->max_elevation,
+                     (double)app->settings.min_elevation);
+          ctx->esp32_responded = true;
+          continue;
+        }
+
+        pass->valid = true;
+        pass->notified = false;
+        app->pass_count++;
+        ctx->esp32_responded = true;
+        FURI_LOG_I(TAG, "Parsed pass: %s AOS=%lu", pass->sat_name,
+                   (unsigned long)pass->aos_time);
       } else if (strncmp(line, "PASSES ", 7) == 0) {
-        // Got all passes
         ctx->esp32_responded = true;
       } else if (strncmp(line, "TLE ", 4) == 0 ||
-                 strncmp(line, "TLE2 ", 5) == 0) {
-        // Got TLE data (for future use)
+                 strncmp(line, "TLE2 ", 5) == 0 ||
+                 strncmp(line, "ACK", 3) == 0) {
         ctx->esp32_responded = true;
       } else if (strcmp(line, "DONE") == 0) {
         ctx->success = true;
@@ -884,17 +1056,21 @@ static int32_t sync_worker_thread(void *context) {
     }
   }
 
-  // If no passes received from ESP32, generate demo passes
   if (app->pass_count == 0) {
-    FURI_LOG_I(TAG, "No real passes, generating demo");
+    FURI_LOG_I(TAG, "No passes from ESP32; falling back to demo data");
     sattrack_generate_demo_passes(app);
+    app->last_sync_real = false;
   } else {
-    // Store the sync tick for countdown calculations
+    // Anchor the countdown to "now". If ESP32 didn't send TIME, fall back to
+    // the Flipper RTC so countdowns are still sensible.
+    if (ctx->synced_time > 0) {
+      app->last_sync_time = ctx->synced_time;
+    } else {
+      app->last_sync_time = furi_hal_rtc_get_timestamp();
+    }
     app->sync_tick = furi_get_tick();
-  }
-
-  if (ctx->synced_time > 0) {
-    app->last_sync_time = ctx->synced_time;
+    app->elapsed_seconds = 0;
+    app->last_sync_real = ctx->esp32_responded;
   }
 
   ctx->success = true;
@@ -938,32 +1114,37 @@ bool sattrack_scene_sync_on_event(void *context, SceneManagerEvent event) {
 
   if (event.type == SceneManagerEventTypeCustom) {
     if (event.event == SYNC_EVENT_COMPLETE) {
-      // Cleanup worker thread
       if (app->uart_worker) {
         furi_thread_join(app->uart_worker);
         furi_thread_free(app->uart_worker);
         app->uart_worker = NULL;
       }
 
-      // Show result
       popup_reset(app->popup);
-      popup_set_header(app->popup, "Sync Complete!", 64, 10, AlignCenter,
-                       AlignTop);
+      const char *header =
+          app->last_sync_real ? "Sync Complete" : "Offline (demo)";
+      popup_set_header(app->popup, header, 64, 10, AlignCenter, AlignTop);
 
-      char result[128];
-      snprintf(result, sizeof(result),
-               "%u passes predicted\n\n"
-               "ISS, Tiangong, Hubble\n"
-               "Location: %.2f, %.2f",
-               app->pass_count, (double)app->location.latitude,
-               (double)app->location.longitude);
+      char result[160];
+      if (app->last_sync_real) {
+        snprintf(result, sizeof(result),
+                 "%u passes loaded\n"
+                 "Lat %.2f  Lon %.2f",
+                 app->pass_count, (double)app->location.latitude,
+                 (double)app->location.longitude);
+      } else {
+        snprintf(result, sizeof(result),
+                 "%u demo passes\n"
+                 "Connect ESP32 board\n"
+                 "for real predictions",
+                 app->pass_count);
+      }
 
       popup_set_text(app->popup, result, 64, 32, AlignCenter, AlignTop);
       popup_set_timeout(app->popup, 3000);
       popup_enable_timeout(app->popup);
 
-      // Notify user
-      notification_message(app->notifications, &sequence_success);
+      sattrack_fire_alert(app);
 
       return true;
     }
@@ -1056,9 +1237,21 @@ static void settings_sound_change(VariableItem *item) {
 static void settings_vibro_change(VariableItem *item) {
   SatTrackApp *app = variable_item_get_context(item);
   uint8_t index = variable_item_get_current_value_index(item);
-
   app->settings.vibro_enabled = (index == 1);
   variable_item_set_current_value_text(item, index == 1 ? "On" : "Off");
+}
+
+static void sattrack_settings_enter_callback(void *context, uint32_t index) {
+  SatTrackApp *app = context;
+  // 0: Min Elevation
+  // 1: Alert
+  // 2: Notif
+  // 3: Sound
+  // 4: Vibro
+  // 5: Set Wi-Fi
+  if (index == 5) {
+    scene_manager_next_scene(app->scene_manager, SatTrackSceneSettingsWifiScan);
+  }
 }
 
 void sattrack_scene_settings_on_enter(void *context) {
@@ -1109,6 +1302,15 @@ void sattrack_scene_settings_on_enter(void *context) {
   variable_item_set_current_value_text(
       item, app->settings.vibro_enabled ? "On" : "Off");
 
+  // Set Wi-Fi
+  bool wifi_set = (strlen(app->settings.wifi_ssid) > 0);
+  item = variable_item_list_add(app->variable_item_list, "Set Wi-Fi", 1, NULL,
+                                NULL);
+  variable_item_set_current_value_text(item, wifi_set ? "Configured" : "Setup");
+
+  variable_item_list_set_enter_callback(app->variable_item_list,
+                                        sattrack_settings_enter_callback, app);
+
   view_dispatcher_switch_to_view(app->view_dispatcher,
                                  SatTrackViewVariableList);
 }
@@ -1122,6 +1324,7 @@ bool sattrack_scene_settings_on_event(void *context, SceneManagerEvent event) {
 void sattrack_scene_settings_on_exit(void *context) {
   SatTrackApp *app = context;
   variable_item_list_reset(app->variable_item_list);
+  sattrack_save_state(app);
 }
 
 // ============================================================================
@@ -1166,5 +1369,222 @@ bool sattrack_scene_about_on_event(void *context, SceneManagerEvent event) {
 
 void sattrack_scene_about_on_exit(void *context) {
   SatTrackApp *app = context;
-  dialog_ex_reset(app->dialog);
+  widget_reset(app->widget);
+}
+// ============================================================================
+// SCENE: Wi-Fi SSID
+// ============================================================================
+
+static void sattrack_wifi_ssid_callback(void *context) {
+  SatTrackApp *app = context;
+  strncpy(app->settings.wifi_ssid, app->text_buffer,
+          sizeof(app->settings.wifi_ssid) - 1);
+  app->settings.wifi_ssid[sizeof(app->settings.wifi_ssid) - 1] = '\0';
+  sattrack_save_state(app);
+  scene_manager_previous_scene(app->scene_manager);
+}
+
+void sattrack_scene_settings_wifi_ssid_on_enter(void *context) {
+  SatTrackApp *app = context;
+  text_input_reset(app->text_input);
+  text_input_set_header_text(app->text_input, "Wi-Fi SSID");
+  strncpy(app->text_buffer, app->settings.wifi_ssid, sizeof(app->text_buffer));
+  text_input_set_result_callback(app->text_input, sattrack_wifi_ssid_callback,
+                                 app, app->text_buffer,
+                                 sizeof(app->text_buffer), false);
+  view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewTextInput);
+}
+
+bool sattrack_scene_settings_wifi_ssid_on_event(void *context,
+                                                SceneManagerEvent event) {
+  UNUSED(context);
+  UNUSED(event);
+  return false;
+}
+
+void sattrack_scene_settings_wifi_ssid_on_exit(void *context) {
+  SatTrackApp *app = context;
+  text_input_reset(app->text_input);
+}
+
+// ============================================================================
+// SCENE: Wi-Fi Password
+// ============================================================================
+
+static void sattrack_wifi_pass_callback(void *context) {
+  SatTrackApp *app = context;
+  strncpy(app->settings.wifi_pass, app->text_buffer,
+          sizeof(app->settings.wifi_pass) - 1);
+  app->settings.wifi_pass[sizeof(app->settings.wifi_pass) - 1] = '\0';
+  sattrack_save_state(app);
+
+  // Push credentials to the ESP32 so the next sync uses them.
+  char cmd[128];
+  snprintf(cmd, sizeof(cmd), "WIFI_SSID %s", app->settings.wifi_ssid);
+  sattrack_uart_send(app, cmd);
+  furi_delay_ms(50);
+  snprintf(cmd, sizeof(cmd), "WIFI_PASS %s", app->settings.wifi_pass);
+  sattrack_uart_send(app, cmd);
+
+  scene_manager_previous_scene(app->scene_manager);
+}
+
+void sattrack_scene_settings_wifi_pass_on_enter(void *context) {
+  SatTrackApp *app = context;
+  text_input_reset(app->text_input);
+  text_input_set_header_text(app->text_input, "Wi-Fi Password");
+  strncpy(app->text_buffer, app->settings.wifi_pass, sizeof(app->text_buffer));
+  text_input_set_result_callback(app->text_input, sattrack_wifi_pass_callback,
+                                 app, app->text_buffer,
+                                 sizeof(app->text_buffer), false);
+  view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewTextInput);
+}
+
+bool sattrack_scene_settings_wifi_pass_on_event(void *context,
+                                                SceneManagerEvent event) {
+  UNUSED(context);
+  UNUSED(event);
+  return false;
+}
+
+void sattrack_scene_settings_wifi_pass_on_exit(void *context) {
+  SatTrackApp *app = context;
+  text_input_reset(app->text_input);
+}
+
+// ============================================================================
+// SCENE: Wi-Fi Scan
+// ============================================================================
+
+static int32_t scan_worker_thread(void *context) {
+  SatTrackApp *app = context;
+  app->scan_count = 0;
+
+  // Send REQ SCAN
+  sattrack_uart_send(app, "REQ SCAN");
+
+  // Read responses loop
+  char line[128];
+  uint32_t start_time = furi_get_tick();
+
+  while (app->scanning &&
+         (furi_get_tick() - start_time < 15000)) { // Check app->scanning
+    if (sattrack_uart_read_line(app, line, sizeof(line), 500)) {
+      // Check for NET
+      if (strncmp(line, "NET ", 4) == 0) {
+        int rssi;
+        char ssid[33];
+        // manual parsing: skip "NET ", read int, skip space, rest is SSID
+        char *ptr = line + 4;
+        char *endptr;
+        rssi = strtol(ptr, &endptr, 10);
+        if (endptr && *endptr == ' ') {
+          // Warning: if SSID has spaces, endptr+1 handles it correctly
+          strncpy(ssid, endptr + 1, 32);
+          ssid[32] = 0;
+          // Store
+          if (app->scan_count < 15) {
+            strncpy(app->scan_ssids[app->scan_count], ssid, 32);
+            app->scan_rssis[app->scan_count] = (int8_t)rssi;
+            app->scan_count++;
+          }
+        }
+      } else if (strncmp(line, "DONE", 4) == 0) {
+      }
+    }
+  }
+
+  if (app->scanning) {
+    view_dispatcher_send_custom_event(app->view_dispatcher,
+                                      100); // 100 = Scan Complete
+  }
+  return 0;
+}
+
+void sattrack_scene_settings_wifi_scan_on_enter(void *context) {
+  SatTrackApp *app = context;
+  // loading_set_header removed as unavailable
+
+  app->scanning = true;
+  app->scan_thread = furi_thread_alloc();
+  furi_thread_set_name(app->scan_thread, "SatTrackScan");
+  furi_thread_set_stack_size(app->scan_thread, 2048);
+  furi_thread_set_callback(app->scan_thread, scan_worker_thread);
+  furi_thread_set_context(app->scan_thread, app);
+  furi_thread_start(app->scan_thread);
+
+  view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewLoading);
+}
+
+bool sattrack_scene_settings_wifi_scan_on_event(void *context,
+                                                SceneManagerEvent event) {
+  SatTrackApp *app = context;
+  if (event.type == SceneManagerEventTypeBack) {
+    app->scanning = false; // Signal thread to stop
+    // Scene Manager will call on_exit which joins thread
+    scene_manager_previous_scene(app->scene_manager);
+    return true;
+  }
+  if (event.type == SceneManagerEventTypeCustom && event.event == 100) {
+    scene_manager_next_scene(app->scene_manager,
+                             SatTrackSceneSettingsWifiScanResults);
+    return true;
+  }
+  return false;
+}
+
+void sattrack_scene_settings_wifi_scan_on_exit(void *context) {
+  SatTrackApp *app = context;
+  furi_thread_join(app->scan_thread);
+  furi_thread_free(app->scan_thread);
+  app->scan_thread = NULL;
+}
+
+// ============================================================================
+// SCENE: Wi-Fi Scan Results
+// ============================================================================
+
+static void sattrack_scan_result_callback(void *context, uint32_t index) {
+  SatTrackApp *app = context;
+  if (index < app->scan_count) {
+    strncpy(app->settings.wifi_ssid, app->scan_ssids[index], 31);
+    // Go to Password scene
+    scene_manager_next_scene(app->scene_manager, SatTrackSceneSettingsWifiPass);
+  }
+}
+
+void sattrack_scene_settings_wifi_scan_results_on_enter(void *context) {
+  SatTrackApp *app = context;
+  submenu_reset(app->submenu);
+  submenu_set_header(app->submenu, "Select Network");
+
+  if (app->scan_count == 0) {
+    submenu_add_item(app->submenu, "[No Networks Found]", 0, NULL, app);
+  } else {
+    for (int i = 0; i < app->scan_count; i++) {
+      char label[64];
+      snprintf(label, sizeof(label), "%s (%ddBm)", app->scan_ssids[i],
+               app->scan_rssis[i]);
+      submenu_add_item(app->submenu, label, i, sattrack_scan_result_callback,
+                       app);
+    }
+  }
+  view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewSubmenu);
+}
+
+bool sattrack_scene_settings_wifi_scan_results_on_event(
+    void *context, SceneManagerEvent event) {
+  SatTrackApp *app = context;
+  if (event.type == SceneManagerEventTypeBack) {
+    // Go back to Settings (skip Scan scene)
+    scene_manager_search_and_switch_to_previous_scene(app->scene_manager,
+                                                      SatTrackSceneSettings);
+    return true;
+  }
+  return false;
+}
+
+void sattrack_scene_settings_wifi_scan_results_on_exit(void *context) {
+  SatTrackApp *app = context;
+  submenu_reset(app->submenu);
 }

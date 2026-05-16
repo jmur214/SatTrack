@@ -52,12 +52,13 @@ public:
   String getIP();
 
   /**
-   * @brief Scan for available networks (for geolocation)
-   * @param results Array to store results
+   * @brief Scan for available networks
+   * @param ssids Array to store SSIDs
+   * @param rssis Array to store RSSIs
    * @param max_results Maximum number of results
    * @return Number of networks found
    */
-  int scanNetworks(String *bssids, int32_t *rssis, int max_results);
+  int scanNetworks(String *ssids, int32_t *rssis, int max_results);
 
 private:
   bool _connected;

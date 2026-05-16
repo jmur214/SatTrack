@@ -10,7 +10,8 @@
 
 UARTProtocol::UARTProtocol(HardwareSerial &serial)
     : _serial(serial), _rxBufferPos(0), _onUpdate(nullptr), _onTLE(nullptr),
-      _onTime(nullptr), _onGeo(nullptr), _onLocation(nullptr) {
+      _onTime(nullptr), _onGeo(nullptr), _onLocation(nullptr),
+      _onWifiSSID(nullptr), _onWifiPass(nullptr), _onScan(nullptr) {
   memset(_rxBuffer, 0, sizeof(_rxBuffer));
 }
 
@@ -51,7 +52,12 @@ bool UARTProtocol::processCommands() {
 }
 
 void UARTProtocol::processLine(const char *line) {
-  Serial.printf("UART RX: %s\n", line);
+  // Redact password lines so the cleartext doesn't end up in the USB log.
+  if (strncmp(line, "WIFI_PASS ", 10) == 0) {
+    Serial.println("UART RX: WIFI_PASS <redacted>");
+  } else {
+    Serial.printf("UART RX: %s\n", line);
+  }
 
   if (strncmp(line, "REQ UPDATE", 10) == 0) {
     if (_onUpdate) {
@@ -70,10 +76,20 @@ void UARTProtocol::processLine(const char *line) {
     if (_onGeo) {
       _onGeo();
     }
+  } else if (strncmp(line, "REQ SCAN", 8) == 0) {
+    if (_onScan) {
+      _onScan();
+    }
   } else if (strncmp(line, "WIFI_SSID ", 10) == 0) {
+    if (_onWifiSSID) {
+      _onWifiSSID(line + 10);
+    }
     Serial.printf("WiFi SSID config received: %s\n", line + 10);
     sendAck();
   } else if (strncmp(line, "WIFI_PASS ", 10) == 0) {
+    if (_onWifiPass) {
+      _onWifiPass(line + 10);
+    }
     Serial.println("WiFi password config received");
     sendAck();
   } else if (strncmp(line, "LOC ", 4) == 0) {
@@ -123,6 +139,11 @@ void UARTProtocol::sendLocation(float lat, float lon, float accuracy) {
   Serial.printf("UART TX: LOC %.6f %.6f %.1f\n", lat, lon, accuracy);
 }
 
+void UARTProtocol::sendNetwork(const char *ssid, int32_t rssi) {
+  _serial.printf("NET %d %s\r\n", (int)rssi, ssid);
+  Serial.printf("UART TX: NET %d %s\n", (int)rssi, ssid);
+}
+
 void UARTProtocol::onUpdateRequest(void (*callback)(void)) {
   _onUpdate = callback;
 }
@@ -138,3 +159,13 @@ void UARTProtocol::onGeoRequest(void (*callback)(void)) { _onGeo = callback; }
 void UARTProtocol::onLocationUpdate(void (*callback)(double, double, double)) {
   _onLocation = callback;
 }
+
+void UARTProtocol::onWifiSSID(void (*callback)(const char *)) {
+  _onWifiSSID = callback;
+}
+
+void UARTProtocol::onWifiPass(void (*callback)(const char *)) {
+  _onWifiPass = callback;
+}
+
+void UARTProtocol::onScanRequest(void (*callback)(void)) { _onScan = callback; }

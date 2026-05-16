@@ -27,7 +27,7 @@
 
 // Storage paths
 #define SATTRACK_DATA_DIR EXT_PATH("apps_data/sattrack")
-#define SATTRACK_SETTINGS_FILE SATTRACK_DATA_DIR "/settings.txt"
+#define SATTRACK_SETTINGS_FILE SATTRACK_DATA_DIR "/settings.dat"
 
 // UART configuration for ESP32 communication
 #define SATTRACK_UART_BAUD 115200
@@ -50,6 +50,10 @@ typedef enum {
   SatTrackSceneLocationEdit,
   SatTrackSceneSync,
   SatTrackSceneSettings,
+  SatTrackSceneSettingsWifiSSID,
+  SatTrackSceneSettingsWifiPass,
+  SatTrackSceneSettingsWifiScan,
+  SatTrackSceneSettingsWifiScanResults,
   SatTrackSceneAbout,
   SatTrackSceneCount,
 } SatTrackScene;
@@ -92,6 +96,8 @@ typedef struct {
   bool notifications_enabled;
   bool sound_enabled;
   bool vibro_enabled;
+  char wifi_ssid[32];
+  char wifi_pass[64];
 } SatTrackSettings;
 
 // Main app structure
@@ -127,13 +133,22 @@ typedef struct {
 
   // State
   uint32_t current_time;
-  uint32_t last_sync_time;
-  uint32_t sync_tick;       // Tick count when sync was performed
+  uint32_t last_sync_time;  // Unix epoch at last sync (0 = never)
+  uint32_t sync_tick;       // furi_get_tick() at moment of sync
   uint32_t elapsed_seconds; // Seconds elapsed since sync
+  bool last_sync_real;      // true if ESP32 responded with TIME/PASS data
   uint8_t selected_pass;
 
   // Buffers
   char text_buffer[64];
+
+  // Wi-Fi Scan Results
+  char scan_ssids[15][33];
+  int8_t scan_rssis[15];
+  uint8_t scan_count;
+  // Scanning State
+  volatile bool scanning;
+  FuriThread *scan_thread;
 
 } SatTrackApp;
 
@@ -168,6 +183,26 @@ void sattrack_scene_sync_on_exit(void *context);
 void sattrack_scene_settings_on_enter(void *context);
 bool sattrack_scene_settings_on_event(void *context, SceneManagerEvent event);
 void sattrack_scene_settings_on_exit(void *context);
+
+void sattrack_scene_settings_wifi_ssid_on_enter(void *context);
+bool sattrack_scene_settings_wifi_ssid_on_event(void *context,
+                                                SceneManagerEvent event);
+void sattrack_scene_settings_wifi_ssid_on_exit(void *context);
+
+void sattrack_scene_settings_wifi_pass_on_enter(void *context);
+bool sattrack_scene_settings_wifi_pass_on_event(void *context,
+                                                SceneManagerEvent event);
+void sattrack_scene_settings_wifi_pass_on_exit(void *context);
+
+void sattrack_scene_settings_wifi_scan_on_enter(void *context);
+bool sattrack_scene_settings_wifi_scan_on_event(void *context,
+                                                SceneManagerEvent event);
+void sattrack_scene_settings_wifi_scan_on_exit(void *context);
+
+void sattrack_scene_settings_wifi_scan_results_on_enter(void *context);
+bool sattrack_scene_settings_wifi_scan_results_on_event(
+    void *context, SceneManagerEvent event);
+void sattrack_scene_settings_wifi_scan_results_on_exit(void *context);
 
 void sattrack_scene_about_on_enter(void *context);
 bool sattrack_scene_about_on_event(void *context, SceneManagerEvent event);

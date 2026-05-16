@@ -72,6 +72,13 @@ public:
   void sendLocation(float lat, float lon, float accuracy);
 
   /**
+   * @brief Send found network
+   * @param ssid Network SSID
+   * @param rssi Signal strength
+   */
+  void sendNetwork(const char *ssid, int32_t rssi);
+
+  /**
    * @brief Set callback for update request
    * @param callback Function to call when REQ UPDATE received
    */
@@ -101,6 +108,24 @@ public:
    */
   void onLocationUpdate(void (*callback)(double lat, double lon, double alt));
 
+  /**
+   * @brief Set callback for Wi-Fi SSID configuration
+   * @param callback Function to call when WIFI_SSID received
+   */
+  void onWifiSSID(void (*callback)(const char *ssid));
+
+  /**
+   * @brief Set callback for Wi-Fi password configuration
+   * @param callback Function to call when WIFI_PASS received
+   */
+  void onWifiPass(void (*callback)(const char *password));
+
+  /**
+   * @brief Set callback for Wi-Fi scan request
+   * @param callback Function to call when REQ SCAN is received
+   */
+  void onScanRequest(void (*callback)(void));
+
 private:
   HardwareSerial &_serial;
   char _rxBuffer[256];
@@ -111,6 +136,9 @@ private:
   void (*_onTime)(void);
   void (*_onGeo)(void);
   void (*_onLocation)(double, double, double);
+  void (*_onWifiSSID)(const char *);
+  void (*_onWifiPass)(const char *);
+  void (*_onScan)(void);
 
   void processLine(const char *line);
 };

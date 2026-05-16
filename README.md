@@ -4,18 +4,17 @@
 
 ## Features
 
-### Phase 1 (Fully Implemented)
-- **Manual Location Entry** - Input your latitude, longitude, and altitude
-- **Location Presets** - Save up to 5 location presets (Home, Work, etc.)
-- **Satellite Tracking** - Track ISS, Tiangong, Hubble Space Telescope (expandable)
-- **TLE Fetching** - Automatic TLE updates from CelesTrak via Wi-Fi
-- **NTP Time Sync** - Accurate time from network servers
-- **Pass Prediction** - SGP4 orbital propagation for accurate pass times
-- **Notifications** - Vibration/sound alerts before passes
-- **Offline Mode** - Works with cached data when Wi-Fi board is disconnected
+- **Manual Location Entry** - Input your latitude, longitude, and altitude. Values persist across launches.
+- **Wi-Fi Setup On Device** - Scan for networks, pick one, enter the password — all from the Flipper. No need to rebuild firmware.
+- **Satellite Tracking** - ISS, Tiangong, Hubble Space Telescope (extendable in `esp32_firmware/src/config.h`).
+- **TLE Fetching** - Automatic TLE updates from CelesTrak over HTTPS.
+- **NTP Time Sync** - Accurate UTC from `pool.ntp.org` / `time.nist.gov` / `time.google.com`.
+- **SGP4 Pass Prediction** - Runs on the ESP32-S2; pre-computed passes are streamed to the Flipper.
+- **Pre-Pass Notifications** - Configurable sound, vibration, and LED alerts that fire `lead_time_min` minutes before each pass.
+- **Offline Demo Mode** - With the Wi-Fi board missing, the Flipper falls back to demo passes so the UI is still walkable.
 
-### Phase 2 (Scaffolding Only)
-- **Wi-Fi Geolocation** - Auto-locate using nearby Wi-Fi networks (disabled, requires API key)
+### Phase 2 (scaffolded, disabled by default)
+- **Wi-Fi Geolocation** - Auto-locate using nearby APs. Requires an API key; see `FEATURE_WIFI_GEOLOCATION` in `esp32_firmware/src/config.h`.
 
 ---
 
@@ -59,13 +58,14 @@ The compiled `.fap` file will be in the `dist` folder. Copy it to your Flipper's
    pip install platformio
    ```
 
-2. **Configure Wi-Fi credentials**:
-   
-   Edit `esp32_firmware/src/config.h`:
+2. **(Optional) Set default Wi-Fi credentials**:
+
+   You can configure Wi-Fi entirely from the Flipper UI (Settings → Set Wi-Fi). If you'd rather hard-code defaults for the very first boot, edit `esp32_firmware/src/config.h`:
    ```cpp
    #define WIFI_SSID "your_wifi_network"
    #define WIFI_PASSWORD "your_wifi_password"
    ```
+   Credentials received over UART always take precedence at runtime and persist on the Flipper.
 
 3. **Build and Flash**:
    ```bash
@@ -90,19 +90,19 @@ The compiled `.fap` file will be in the `dist` folder. Copy it to your Flipper's
 
 ### Initial Setup
 
-1. **Connect the Wi-Fi Dev Board** to your Flipper Zero
-2. **Launch SatTrack** from the Flipper menu (GPIO → SatTrack)
+1. **Connect the Wi-Fi Dev Board** to your Flipper Zero.
+2. **Launch SatTrack** from the Flipper menu (GPIO → SatTrack).
 3. **Set your location**:
-   - Go to **Location** menu
-   - Enter your **Latitude** (e.g., 41.8781 for Chicago)
-   - Enter your **Longitude** (e.g., -87.6298 for Chicago)
+   - Go to **Location**
+   - Enter your **Latitude** (e.g., `41.8781` for Chicago)
+   - Enter your **Longitude** (e.g., `-87.6298` for Chicago)
    - Optionally enter **Altitude** in meters
-   - **Save as Preset** for future use
-4. **Sync data**:
-   - Go to **Sync Data** menu
-   - The app will fetch current time and TLE data
-5. **View passes**:
-   - Go to **Upcoming Passes** to see next satellite passes
+   - Values are saved to the SD card automatically.
+4. **Set Wi-Fi** (Settings → Set Wi-Fi):
+   - Pick your network from the scan list and enter the password.
+   - Credentials are saved on the Flipper and pushed to the ESP32.
+5. **Sync data**: choose **Sync Now** from the main menu. The Flipper waits up to 30 s while the ESP32 syncs NTP, fetches TLEs, runs SGP4, and streams back the next 24 h of passes.
+6. **View passes**: choose **Passes** to see what's upcoming.
 
 ### Understanding Pass Information
 
@@ -117,24 +117,22 @@ Tap a pass for more details:
 - **LOS** (Loss of Signal) - When it sets below horizon
 - **Duration** - How long the pass lasts
 
-### Settings
+### Settings (configurable from the Flipper UI)
 
-| Setting | Description | Default |
-|---------|-------------|---------|
-| Min Elevation | Ignore passes below this angle | 10° |
-| Lead Time | How early to notify before pass | 10 min |
-| Predict Ahead | How far to look for passes | 24 hours |
-| Max Passes | Number of passes to display | 10 |
-| Notifications | Enable/disable alerts | ON |
-| Vibration | Vibrate on alert | ON |
-| Sound | Beep on alert | ON |
+| Setting | Description | Default | Options |
+|---------|-------------|---------|---------|
+| Min Elevation | Hide passes with a peak below this angle | 10° | 0, 5, 10, 15, 20, 25, 30, 45, 60 |
+| Alert Before | Lead time for the pre-pass notification | 10 min | 5, 10, 15, 20, 30, 45, 60 |
+| Notifications | Master enable for alerts | On | On / Off |
+| Sound | Play tones on alert | On | On / Off |
+| Vibration | Vibrate on alert | On | On / Off |
+| Set Wi-Fi | Scan + pick + enter password | — | — |
+
+Prediction horizon (24 h) and max-passes-returned (10) are currently fixed in the ESP32 firmware (`esp32_firmware/src/main.cpp::sendPassPredictions`). Min Elevation below 10° is also clamped by the ESP32 floor.
 
 ### Offline Mode
 
-If the Wi-Fi Dev Board is disconnected:
-- The app continues to work with cached TLE data
-- Pass predictions remain accurate for ~1-2 weeks
-- "Sync Data" shows a message to connect the board for updates
+If the Wi-Fi Dev Board is missing or unreachable, syncing yields a fixed set of **demo passes** (clearly labelled "Offline (demo)" in the sync result popup). This lets you exercise the UI without hardware; values are not real predictions. Pass caching across power cycles is not implemented.
 
 ---
 
@@ -157,14 +155,25 @@ If the Wi-Fi Dev Board is disconnected:
 | Complete | `DONE` | `DONE` | Transaction complete |
 | Error | `ERR <code> <message>` | `ERR 404 TLE not found` | Error reporting |
 
+### Messages: ESP32 → Flipper (extended)
+
+| Message | Format | Example | Description |
+|---------|--------|---------|-------------|
+| Network | `NET <rssi> <ssid>` | `NET -52 MyWiFi` | One Wi-Fi network found during scan |
+| Ack | `ACK` | `ACK` | Acknowledges WIFI_SSID / WIFI_PASS / LOC |
+
 ### Messages: Flipper → ESP32
 
 | Message | Format | Description |
 |---------|--------|-------------|
 | Request Time | `REQ TIME` | Request NTP time |
 | Request TLE | `REQ TLE <sat_id>` | Request specific satellite TLE |
-| Request Update | `REQ UPDATE` | Request time + calculate new pass predictions |
-| Request Geo | `REQ GEO` | Request Wi-Fi geolocation (Phase 2) |
+| Request Update | `REQ UPDATE` | Sync time, fetch TLEs, run SGP4, return all passes |
+| Request Geo | `REQ GEO` | Request Wi-Fi geolocation (Phase 2 — returns ERR 501) |
+| Request Scan | `REQ SCAN` | Scan nearby Wi-Fi networks; ESP32 replies with `NET` lines + `DONE` |
+| Set SSID | `WIFI_SSID <ssid>` | Configure Wi-Fi SSID at runtime |
+| Set Password | `WIFI_PASS <password>` | Configure Wi-Fi password; triggers ESP32 reconnect |
+| Set Location | `LOC <lat> <lon> <alt>` | Observer position used for SGP4 look-angle math |
 
 ### Error Codes
 
@@ -241,34 +250,22 @@ Phase 2 adds code structure for Wi-Fi-based geolocation but is **disabled by def
 
 ---
 
-## Debug View
-
-The Debug Info screen shows:
-- Current UTC time
-- Location status and coordinates
-- TLE validity and age
-- Number of passes found
-- Next pass information
-- UART connection status
-
----
-
 ## Technical Details
 
+### Where the math runs
+**SGP4 orbital propagation runs on the ESP32-S2**, not on the Flipper. The ESP32 parses TLEs, propagates the orbit, computes look-angles from the observer position the Flipper sent, and streams pre-computed pass records back over UART. The Flipper just displays them and handles countdowns / notifications.
+
 ### SGP4 Implementation
-The app uses the SGP4 (Simplified General Perturbations 4) model for orbital propagation. This is the standard algorithm for predicting satellite positions from TLE data, providing accuracy within ~1 km for typical prediction horizons.
+The ESP32 uses a simplified SGP4 propagator (`esp32_firmware/src/sgp4_predictor.cpp`) sufficient for predicting LEO satellite passes a day ahead. It is not a full SDP4 (deep-space) implementation; expect ~1–2 km position error over a day.
 
 ### Pass Detection Algorithm
-1. **Coarse Search**: Steps through time in 60-second intervals looking for elevation threshold crossings
-2. **Fine Refinement**: Uses binary search with 1-second resolution to find precise AOS/LOS times
-3. **Max Elevation**: Ternary search finds the peak elevation during each pass
+The ESP32 steps forward in 1-minute intervals over the prediction horizon and looks for elevation crossings above the threshold. AOS, LOS, max elevation, and azimuth are taken from the boundary samples — accuracy is therefore on the order of ±1 minute on AOS/LOS. Higher resolution is on the wishlist.
 
 ### Storage
-Data is persisted to the Flipper's SD card:
-- `/ext/apps_data/sattrack/settings.dat` - User settings
-- `/ext/apps_data/sattrack/locations.dat` - Location presets
-- `/ext/apps_data/sattrack/satellites.dat` - Satellite configs + TLEs
-- `/ext/apps_data/sattrack/passes.dat` - Cached pass predictions
+The Flipper writes a single versioned binary file to its SD card:
+- `/ext/apps_data/sattrack/settings.dat` — observer location, alert/elevation settings, Wi-Fi credentials.
+
+Pass predictions and TLEs are intentionally not persisted; they're fetched fresh on every sync.
 
 ---
 
