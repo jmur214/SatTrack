@@ -17,6 +17,7 @@
 #include <gui/modules/variable_item_list.h>
 #include <gui/modules/widget.h>
 #include <gui/scene_manager.h>
+#include <gui/view.h>
 #include <gui/view_dispatcher.h>
 #include <notification/notification_messages.h>
 #include <storage/storage.h>
@@ -42,7 +43,15 @@ typedef enum {
   SatTrackViewVariableList,
   SatTrackViewDialog,
   SatTrackViewWidget,
+  SatTrackViewSkyChart,
 } SatTrackView;
+
+#define SATTRACK_SKYCHART_SAMPLES 30
+
+typedef struct {
+  float azimuth;
+  float elevation;
+} SkyChartSample;
 
 typedef enum {
   SatTrackSceneMainMenu,
@@ -130,6 +139,7 @@ typedef struct {
   VariableItemList *variable_item_list;
   DialogEx *dialog;
   Widget *widget;
+  View *skychart_view; // Custom-drawn polar sky chart for the pass detail
 
   // Data
   Location location;
@@ -146,6 +156,14 @@ typedef struct {
   uint8_t tle_cache_count;
   Sgp4Elements tle_elements[SATTRACK_MAX_SATELLITES];
   bool tle_elements_valid[SATTRACK_MAX_SATELLITES];
+
+  // Sky-chart per-pass state. Sampled once on scene entry; live dot updated
+  // on each tick while the pass is happening.
+  SkyChartSample skychart_arc[SATTRACK_SKYCHART_SAMPLES];
+  uint8_t skychart_arc_count;
+  float skychart_live_az;
+  float skychart_live_el;
+  bool skychart_live_valid;
 
   // UART
   FuriStreamBuffer *uart_rx_stream;

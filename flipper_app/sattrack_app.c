@@ -7,8 +7,13 @@
 #include <datetime/datetime.h>
 #include <furi_hal_serial.h>
 #include <furi_hal_serial_control.h>
+#include <gui/canvas.h>
 #include <stdlib.h>
 #include <string.h>
+
+// SGP4 math uses doubles end-to-end; the polar-coord helpers below want it too.
+// The Flipper toolchain otherwise flags every implicit float->double promotion.
+#pragma GCC diagnostic ignored "-Wdouble-promotion"
 
 #define TAG "SatTrack"
 
@@ -417,6 +422,13 @@ static bool sattrack_custom_event_callback(void *context, uint32_t event) {
   return scene_manager_handle_custom_event(app->scene_manager, event);
 }
 
+// Forward declarations for the sky-chart helpers defined further down — the
+// app allocator needs them before the pass-detail scene block.
+typedef struct {
+  SatTrackApp *app;
+} SkyChartModel;
+static void sattrack_skychart_draw(Canvas *canvas, void *model_ptr);
+
 static SatTrackApp *sattrack_app_alloc(void) {
   SatTrackApp *app = malloc(sizeof(SatTrackApp));
   memset(app, 0, sizeof(SatTrackApp));
@@ -489,6 +501,17 @@ static SatTrackApp *sattrack_app_alloc(void) {
   view_dispatcher_add_view(app->view_dispatcher, SatTrackViewWidget,
                            widget_get_view(app->widget));
 
+  // Sky-chart view: custom canvas drawing, model carries an app backref so
+  // the draw callback can read from app fields.
+  app->skychart_view = view_alloc();
+  view_allocate_model(app->skychart_view, ViewModelTypeLockFree,
+                      sizeof(SkyChartModel));
+  with_view_model(app->skychart_view, SkyChartModel * m, { m->app = app; },
+                  false);
+  view_set_draw_callback(app->skychart_view, sattrack_skychart_draw);
+  view_dispatcher_add_view(app->view_dispatcher, SatTrackViewSkyChart,
+                           app->skychart_view);
+
   return app;
 }
 
@@ -515,11 +538,13 @@ static void sattrack_app_free(SatTrackApp *app) {
   view_dispatcher_remove_view(app->view_dispatcher, SatTrackViewVariableList);
   view_dispatcher_remove_view(app->view_dispatcher, SatTrackViewDialog);
   view_dispatcher_remove_view(app->view_dispatcher, SatTrackViewWidget);
+  view_dispatcher_remove_view(app->view_dispatcher, SatTrackViewSkyChart);
 
   // Free views
   submenu_free(app->submenu);
   popup_free(app->popup);
   loading_free(app->loading);
+  view_free(app->skychart_view);
   text_input_free(app->text_input);
   variable_item_list_free(app->variable_item_list);
   dialog_ex_free(app->dialog);
@@ -771,59 +796,215 @@ void sattrack_scene_passes_list_on_exit(void *context) {
 // SCENE: Pass Detail
 // ============================================================================
 
-// Reusable buffer so the popup-text pointer remains valid across redraws.
-static char g_pass_detail_text[192];
+// ============================================================================
+// Sky chart helpers (Phase B)
+// ============================================================================
 
-static void sattrack_pass_detail_render(SatTrackApp *app) {
+// SkyChartModel typedef'd up near the app allocator forward-decls.
+
+// Polar projection: zenith at center, horizon at outer ring. North is up.
+static void skychart_az_el_to_xy(int cx, int cy, int r, double az, double el,
+                                 int *x, int *y) {
+  double radial = (90.0 - el) / 90.0 * (double)r;
+  if (radial < 0) radial = 0;
+  if (radial > (double)r) radial = (double)r;
+  double theta = az * (M_PI / 180.0);
+  *x = cx + (int)(radial * sin(theta) + 0.5);
+  *y = cy - (int)(radial * cos(theta) + 0.5);
+}
+
+// Find a cached TLE matching this pass's satellite. Returns -1 if missing.
+static int8_t sattrack_find_elements_for(const SatTrackApp *app,
+                                         const char *sat_name) {
+  for (uint8_t i = 0; i < app->tle_cache_count; i++) {
+    if (app->tle_elements_valid[i] &&
+        strncmp(app->tle_cache[i].name, sat_name,
+                sizeof(app->tle_cache[i].name) - 1) == 0) {
+      return (int8_t)i;
+    }
+  }
+  return -1;
+}
+
+static void sattrack_skychart_compute_arc(SatTrackApp *app) {
+  app->skychart_arc_count = 0;
+  app->skychart_live_valid = false;
+
+  if (app->selected_pass >= app->pass_count) {
+    return;
+  }
+  SatellitePass *pass = &app->passes[app->selected_pass];
+  if (pass->los_time <= pass->aos_time) {
+    return;
+  }
+
+  Sgp4Observer obs = {app->location.latitude, app->location.longitude,
+                      app->location.altitude};
+  int slot = sattrack_find_elements_for(app, pass->sat_name);
+
+  if (slot >= 0) {
+    // SGP4-driven arc: propagate at evenly-spaced times across the pass.
+    Sgp4LookAngles angles;
+    for (int i = 0; i < SATTRACK_SKYCHART_SAMPLES; i++) {
+      uint32_t t = pass->aos_time + (uint32_t)((uint64_t)(pass->los_time -
+                                                          pass->aos_time) *
+                                               i / (SATTRACK_SKYCHART_SAMPLES - 1));
+      if (sgp4_compute_now(&app->tle_elements[slot], &obs, t, &angles) &&
+          angles.elevation > 0.0) {
+        app->skychart_arc[app->skychart_arc_count].azimuth =
+            (float)angles.azimuth;
+        app->skychart_arc[app->skychart_arc_count].elevation =
+            (float)angles.elevation;
+        app->skychart_arc_count++;
+      }
+    }
+  } else {
+    // Demo / no-TLE fallback: 3-point arc through (aos_az, 0), (mid, max), (los_az, 0).
+    // Wraparound mid: if aos and los are >180° apart, swap to the short side.
+    float aoa = pass->aos_azimuth;
+    float loa = pass->los_azimuth;
+    float mid;
+    if (fabsf(aoa - loa) > 180.0f) {
+      mid = (aoa + loa) / 2.0f + 180.0f;
+      if (mid >= 360.0f) mid -= 360.0f;
+    } else {
+      mid = (aoa + loa) / 2.0f;
+    }
+    app->skychart_arc[0].azimuth = aoa;
+    app->skychart_arc[0].elevation = 0.5f;
+    app->skychart_arc[1].azimuth = mid;
+    app->skychart_arc[1].elevation = pass->max_elevation;
+    app->skychart_arc[2].azimuth = loa;
+    app->skychart_arc[2].elevation = 0.5f;
+    app->skychart_arc_count = 3;
+  }
+}
+
+// True when the pass has no cached TLE — i.e. arc came from the fallback.
+static bool slot_label_is_demo(const SatTrackApp *app,
+                               const SatellitePass *pass) {
+  return sattrack_find_elements_for(app, pass->sat_name) < 0;
+}
+
+static void sattrack_skychart_update_live(SatTrackApp *app) {
+  app->skychart_live_valid = false;
+  if (app->selected_pass >= app->pass_count) return;
+  SatellitePass *pass = &app->passes[app->selected_pass];
+
+  uint32_t now = sattrack_now_unix(app);
+  if (now == 0 || now < pass->aos_time || now >= pass->los_time) {
+    return;
+  }
+  int slot = sattrack_find_elements_for(app, pass->sat_name);
+  if (slot < 0) return;
+
+  Sgp4Observer obs = {app->location.latitude, app->location.longitude,
+                      app->location.altitude};
+  Sgp4LookAngles angles;
+  if (sgp4_compute_now(&app->tle_elements[slot], &obs, now, &angles)) {
+    app->skychart_live_az = (float)angles.azimuth;
+    app->skychart_live_el = (float)angles.elevation;
+    app->skychart_live_valid = true;
+  }
+}
+
+static void sattrack_skychart_draw(Canvas *canvas, void *model_ptr) {
+  SkyChartModel *m = model_ptr;
+  SatTrackApp *app = m->app;
   if (app->selected_pass >= app->pass_count) {
     return;
   }
   SatellitePass *pass = &app->passes[app->selected_pass];
 
-  char time_aos[8], time_los[8];
-  sattrack_format_time(pass->aos_time, time_aos, sizeof(time_aos));
-  sattrack_format_time(pass->los_time, time_los, sizeof(time_los));
+  const int CX = 31, CY = 32, R = 28;
 
-  uint32_t duration = 0;
-  if (pass->los_time > pass->aos_time) {
-    duration = (pass->los_time - pass->aos_time) / 60;
+  canvas_clear(canvas);
+  canvas_set_color(canvas, ColorBlack);
+
+  // Horizon circle + crosshairs for orientation
+  canvas_draw_circle(canvas, CX, CY, R);
+  canvas_draw_dot(canvas, CX, CY);
+
+  // Compass labels (just outside the ring).
+  canvas_set_font(canvas, FontSecondary);
+  canvas_draw_str_aligned(canvas, CX, CY - R - 1, AlignCenter, AlignBottom, "N");
+  canvas_draw_str_aligned(canvas, CX, CY + R + 1, AlignCenter, AlignTop, "S");
+  canvas_draw_str_aligned(canvas, CX - R - 2, CY, AlignRight, AlignCenter, "W");
+  canvas_draw_str_aligned(canvas, CX + R + 2, CY, AlignLeft, AlignCenter, "E");
+
+  // Arc (connect consecutive samples).
+  for (uint8_t i = 1; i < app->skychart_arc_count; i++) {
+    int x1, y1, x2, y2;
+    skychart_az_el_to_xy(CX, CY, R, app->skychart_arc[i - 1].azimuth,
+                         app->skychart_arc[i - 1].elevation, &x1, &y1);
+    skychart_az_el_to_xy(CX, CY, R, app->skychart_arc[i].azimuth,
+                         app->skychart_arc[i].elevation, &x2, &y2);
+    canvas_draw_line(canvas, x1, y1, x2, y2);
   }
+
+  // AOS marker (small circle); LOS marker (small filled box).
+  if (app->skychart_arc_count > 0) {
+    int x, y;
+    skychart_az_el_to_xy(CX, CY, R, app->skychart_arc[0].azimuth,
+                         app->skychart_arc[0].elevation, &x, &y);
+    canvas_draw_circle(canvas, x, y, 2);
+
+    int last = app->skychart_arc_count - 1;
+    skychart_az_el_to_xy(CX, CY, R, app->skychart_arc[last].azimuth,
+                         app->skychart_arc[last].elevation, &x, &y);
+    canvas_draw_box(canvas, x - 1, y - 1, 3, 3);
+  }
+
+  // Live dot during the pass.
+  if (app->skychart_live_valid && app->skychart_live_el > 0) {
+    int x, y;
+    skychart_az_el_to_xy(CX, CY, R, app->skychart_live_az,
+                         app->skychart_live_el, &x, &y);
+    canvas_draw_disc(canvas, x, y, 3);
+  }
+
+  // Right-hand text panel.
+  canvas_set_font(canvas, FontPrimary);
+  canvas_draw_str(canvas, 66, 10, pass->sat_name);
+
+  canvas_set_font(canvas, FontSecondary);
+  char buf[24];
 
   uint32_t now = sattrack_now_unix(app);
-  char status[24];
   if (now != 0 && now >= pass->los_time) {
-    snprintf(status, sizeof(status), "Past");
+    snprintf(buf, sizeof(buf), "Past");
   } else if (now != 0 && now >= pass->aos_time) {
-    snprintf(status, sizeof(status), "NOW");
+    snprintf(buf, sizeof(buf), "NOW");
   } else {
-    // Show second-granularity countdown in the detail view so liveness is
-    // obvious; the list view stays coarser to avoid clutter.
     uint32_t t = (now != 0) ? (pass->aos_time - now) : 0;
-    uint32_t hh = t / 3600;
-    uint32_t mm = (t % 3600) / 60;
-    uint32_t ss = t % 60;
-    if (hh > 0) {
-      snprintf(status, sizeof(status), "%luh %lum %lus", (unsigned long)hh,
-               (unsigned long)mm, (unsigned long)ss);
-    } else if (mm > 0) {
-      snprintf(status, sizeof(status), "%lum %lus", (unsigned long)mm,
+    uint32_t hh = t / 3600, mm = (t % 3600) / 60, ss = t % 60;
+    if (hh > 0)
+      snprintf(buf, sizeof(buf), "%luh %lum", (unsigned long)hh,
+               (unsigned long)mm);
+    else if (mm > 0)
+      snprintf(buf, sizeof(buf), "%lum %lus", (unsigned long)mm,
                (unsigned long)ss);
-    } else {
-      snprintf(status, sizeof(status), "%lus", (unsigned long)ss);
-    }
+    else
+      snprintf(buf, sizeof(buf), "%lus", (unsigned long)ss);
   }
+  canvas_draw_str(canvas, 66, 22, buf);
 
-  snprintf(g_pass_detail_text, sizeof(g_pass_detail_text),
-           "In: %s\n"
-           "Rise: %s (%s)\n"
-           "Set:  %s (%s)\n"
-           "Max: %d deg  Dur: %lu min",
-           status, time_aos, sattrack_azimuth_to_direction(pass->aos_azimuth),
-           time_los, sattrack_azimuth_to_direction(pass->los_azimuth),
-           (int)pass->max_elevation, (unsigned long)duration);
+  snprintf(buf, sizeof(buf), "Max %d", (int)pass->max_elevation);
+  canvas_draw_str(canvas, 66, 34, buf);
 
-  popup_set_header(app->popup, pass->sat_name, 64, 3, AlignCenter, AlignTop);
-  popup_set_text(app->popup, g_pass_detail_text, 64, 18, AlignCenter, AlignTop);
+  uint32_t dur = (pass->los_time > pass->aos_time)
+                     ? (pass->los_time - pass->aos_time) / 60
+                     : 0;
+  snprintf(buf, sizeof(buf), "Dur %lum", (unsigned long)dur);
+  canvas_draw_str(canvas, 66, 46, buf);
+
+  if (app->skychart_live_valid) {
+    snprintf(buf, sizeof(buf), "El %d Az %d",
+             (int)app->skychart_live_el, (int)app->skychart_live_az);
+    canvas_draw_str(canvas, 66, 58, buf);
+  } else if (slot_label_is_demo(app, pass)) {
+    canvas_draw_str(canvas, 66, 58, "(demo)");
+  }
 }
 
 void sattrack_scene_pass_detail_on_enter(void *context) {
@@ -834,19 +1015,19 @@ void sattrack_scene_pass_detail_on_enter(void *context) {
     return;
   }
 
-  popup_reset(app->popup);
-  popup_set_timeout(app->popup, 0);
-  popup_disable_timeout(app->popup);
-  sattrack_pass_detail_render(app);
-
-  view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewPopup);
+  sattrack_skychart_compute_arc(app);
+  sattrack_skychart_update_live(app);
+  view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewSkyChart);
 }
 
 bool sattrack_scene_pass_detail_on_event(void *context,
                                          SceneManagerEvent event) {
   SatTrackApp *app = context;
   if (event.type == SceneManagerEventTypeTick) {
-    sattrack_pass_detail_render(app);
+    sattrack_skychart_update_live(app);
+    // Trigger a redraw by committing the view model (data is read directly
+    // from the app struct, but the commit forces the dispatcher to repaint).
+    with_view_model(app->skychart_view, SkyChartModel * m, { UNUSED(m); }, true);
     return true;
   }
   return false;
@@ -854,7 +1035,8 @@ bool sattrack_scene_pass_detail_on_event(void *context,
 
 void sattrack_scene_pass_detail_on_exit(void *context) {
   SatTrackApp *app = context;
-  popup_reset(app->popup);
+  app->skychart_arc_count = 0;
+  app->skychart_live_valid = false;
 }
 
 // ============================================================================
