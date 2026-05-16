@@ -22,11 +22,14 @@
 #include <notification/notification_messages.h>
 #include <storage/storage.h>
 
+#include "sat_catalog.h"
 #include "sgp4.h"
 
 #define SATTRACK_VERSION "1.0.0"
-#define SATTRACK_MAX_SATELLITES 5
+#define SATTRACK_MAX_SATELLITES 16
 #define SATTRACK_MAX_PASSES 20
+#define SATTRACK_CATALOG_MAX 32  // upper bound on persisted enabled[] size
+#define SATTRACK_MAX_CUSTOM 8    // user-added NORAD IDs not in the catalog
 
 // Storage paths
 #define SATTRACK_DATA_DIR EXT_PATH("apps_data/sattrack")
@@ -65,6 +68,8 @@ typedef enum {
   SatTrackSceneSettingsWifiPass,
   SatTrackSceneSettingsWifiScan,
   SatTrackSceneSettingsWifiScanResults,
+  SatTrackSceneSatellites,
+  SatTrackSceneSatellitesAddCustom,
   SatTrackSceneAbout,
   SatTrackSceneCount,
 } SatTrackScene;
@@ -165,6 +170,12 @@ typedef struct {
   float skychart_live_el;
   bool skychart_live_valid;
 
+  // Satellite picker state: per-catalog-entry enable flags + extra
+  // user-added NORAD IDs that aren't in the curated catalog.
+  bool catalog_enabled[SATTRACK_CATALOG_MAX];
+  uint32_t custom_norads[SATTRACK_MAX_CUSTOM];
+  uint8_t custom_count;
+
   // UART
   FuriStreamBuffer *uart_rx_stream;
   FuriHalSerialHandle *serial_handle;
@@ -247,6 +258,15 @@ void sattrack_scene_settings_wifi_scan_results_on_exit(void *context);
 void sattrack_scene_about_on_enter(void *context);
 bool sattrack_scene_about_on_event(void *context, SceneManagerEvent event);
 void sattrack_scene_about_on_exit(void *context);
+
+void sattrack_scene_satellites_on_enter(void *context);
+bool sattrack_scene_satellites_on_event(void *context, SceneManagerEvent event);
+void sattrack_scene_satellites_on_exit(void *context);
+
+void sattrack_scene_satellites_add_custom_on_enter(void *context);
+bool sattrack_scene_satellites_add_custom_on_event(void *context,
+                                                   SceneManagerEvent event);
+void sattrack_scene_satellites_add_custom_on_exit(void *context);
 
 // Utility functions
 const char *sattrack_azimuth_to_direction(float azimuth);

@@ -43,13 +43,21 @@ ObserverLocation observerLocation = {41.8781, -87.6298, 180.0};
 String g_wifiSSID = WIFI_SSID;
 String g_wifiPass = WIFI_PASSWORD;
 
-// Cached TLE data
+// Cached TLE data. Sized to match Flipper's SATTRACK_MAX_SATELLITES so we can
+// hold one entry per requested sat in the SAT_LIST.
+#define ESP32_MAX_SATS 16
 struct CachedTLE {
   TLEData data;
   OrbitalElements elements;
   bool valid;
   uint32_t fetchTime;
-} cachedTLEs[3];
+  uint32_t noradId;        // What we fetched + the label used on the wire.
+} cachedTLEs[ESP32_MAX_SATS];
+
+// Active sat list from the Flipper. If satListCount == 0 we fall back to
+// DEFAULT_SATELLITES so the firmware still works on a fresh boot.
+uint32_t g_satList[ESP32_MAX_SATS];
+uint8_t g_satListCount = 0;
 
 // Forward declarations
 void handleUpdateRequest();
@@ -60,6 +68,7 @@ void handleLocationUpdate(double lat, double lon, double alt);
 void handleWifiSSID(const char *ssid);
 void handleWifiPass(const char *pass);
 void handleScanRequest();
+void handleSatList(const char *args);
 void sendPassPredictions();
 
 void setup() {
@@ -92,6 +101,7 @@ void setup() {
   uartProtocol.onWifiSSID(handleWifiSSID);
   uartProtocol.onWifiPass(handleWifiPass);
   uartProtocol.onScanRequest(handleScanRequest);
+  uartProtocol.onSatList(handleSatList);
 
   // Connect to Wi-Fi
   USBSerial.println("Connecting to Wi-Fi...");
@@ -143,36 +153,41 @@ void loop() {
 }
 
 /**
- * @brief Send predicted passes to Flipper
+ * @brief Send predicted passes to Flipper. Iterates whatever's currently in
+ *        cachedTLEs[] — populated by handleUpdateRequest from g_satList or
+ *        DEFAULT_SATELLITES depending on whether SAT_LIST was received.
  */
 void sendPassPredictions() {
   uint32_t currentTime = ntpSync.getUnixTime();
+  int satCount = (g_satListCount > 0) ? g_satListCount : 3;
 
   USBSerial.printf("Predicting passes for location: %.4f, %.4f, %.1f\n",
                    observerLocation.latitude, observerLocation.longitude,
                    observerLocation.altitude);
 
-  // Collect all passes from all satellites
-  SatellitePass allPasses[MAX_PREDICTED_PASSES * 3];
+  SatellitePass allPasses[MAX_PREDICTED_PASSES * ESP32_MAX_SATS];
   int totalPasses = 0;
+  const int allCap = MAX_PREDICTED_PASSES * ESP32_MAX_SATS;
 
-  for (int i = 0; i < 3 && totalPasses < MAX_PREDICTED_PASSES * 3; i++) {
+  for (int i = 0; i < satCount && totalPasses < allCap; i++) {
     if (!cachedTLEs[i].valid)
       continue;
 
-    SatellitePass passes[MAX_PREDICTED_PASSES];
-    int count = predictPasses(cachedTLEs[i].elements,
-                              DEFAULT_SATELLITES[i].id, // Use ID (no spaces)
-                              observerLocation, currentTime, 24,
-                              10.0, // 24 hours ahead, min 10° elevation
-                              passes, MAX_PREDICTED_PASSES);
+    char satLabel[12];
+    snprintf(satLabel, sizeof(satLabel), "%lu",
+             (unsigned long)cachedTLEs[i].noradId);
 
-    for (int j = 0; j < count && totalPasses < MAX_PREDICTED_PASSES * 3; j++) {
+    SatellitePass passes[MAX_PREDICTED_PASSES];
+    int count = predictPasses(cachedTLEs[i].elements, satLabel,
+                              observerLocation, currentTime, 24, 10.0, passes,
+                              MAX_PREDICTED_PASSES);
+
+    for (int j = 0; j < count && totalPasses < allCap; j++) {
       allPasses[totalPasses++] = passes[j];
     }
   }
 
-  // Sort passes by AOS time (simple bubble sort)
+  // Sort by AOS time so the Flipper sees them in chronological order.
   for (int i = 0; i < totalPasses - 1; i++) {
     for (int j = 0; j < totalPasses - i - 1; j++) {
       if (allPasses[j].aosTime > allPasses[j + 1].aosTime) {
@@ -183,16 +198,11 @@ void sendPassPredictions() {
     }
   }
 
-  // Send passes to Flipper (limit to first 10)
   int passesToSend = min(totalPasses, 10);
-
   USBSerial.printf("Sending %d passes to Flipper\n", passesToSend);
 
-  // Send pass data
   for (int i = 0; i < passesToSend; i++) {
     SatellitePass &pass = allPasses[i];
-
-    // Format: PASS <name> <aos_time> <los_time> <max_el> <aos_az> <los_az>
     char buf[128];
     snprintf(buf, sizeof(buf), "PASS %s %lu %lu %.1f %.1f %.1f", pass.satName,
              (unsigned long)pass.aosTime, (unsigned long)pass.losTime,
@@ -203,7 +213,6 @@ void sendPassPredictions() {
     delay(10);
   }
 
-  // Send number of passes
   Serial1.printf("PASSES %d\n", passesToSend);
 }
 
@@ -230,47 +239,76 @@ void handleUpdateRequest() {
     }
   }
 
-  // Send current time
   uint32_t unix_time = ntpSync.getUnixTime();
   uartProtocol.sendTime(unix_time);
 
-  // Fetch TLEs and parse orbital elements
-  for (size_t i = 0; i < DEFAULT_SATELLITE_COUNT && i < 3; i++) {
-    const SatelliteConfig &sat = DEFAULT_SATELLITES[i];
+  // Build the working list of sats to fetch: the Flipper's SAT_LIST if we
+  // received one, otherwise the legacy DEFAULT_SATELLITES.
+  uint32_t fetchList[ESP32_MAX_SATS];
+  int fetchCount = 0;
+  if (g_satListCount > 0) {
+    for (int i = 0; i < g_satListCount && fetchCount < ESP32_MAX_SATS; i++) {
+      fetchList[fetchCount++] = g_satList[i];
+    }
+  } else {
+    for (size_t i = 0; i < DEFAULT_SATELLITE_COUNT && fetchCount < ESP32_MAX_SATS;
+         i++) {
+      fetchList[fetchCount++] = DEFAULT_SATELLITES[i].norad_id;
+    }
+  }
 
-    USBSerial.printf("Fetching TLE for %s...\n", sat.name);
+  // Invalidate the cache slots we're about to repopulate.
+  for (int i = 0; i < fetchCount; i++) {
+    cachedTLEs[i].valid = false;
+    cachedTLEs[i].noradId = fetchList[i];
+  }
+
+  for (int i = 0; i < fetchCount; i++) {
+    uint32_t norad = fetchList[i];
+    char idLabel[12];
+    snprintf(idLabel, sizeof(idLabel), "%lu", (unsigned long)norad);
+
+    USBSerial.printf("Fetching TLE for NORAD %s...\n", idLabel);
 
     TLEData tle;
-    if (tleFetcher.fetchFromEndpoint(sat.tle_endpoint, sat.id, &tle)) {
+    if (tleFetcher.fetchByNoradId(norad, &tle)) {
       cachedTLEs[i].data = tle;
       cachedTLEs[i].fetchTime = unix_time;
-
-      // Parse TLE into orbital elements
       if (parseTLE(tle.line1.c_str(), tle.line2.c_str(),
                    cachedTLEs[i].elements)) {
         cachedTLEs[i].valid = true;
-        USBSerial.printf("Parsed TLE for %s successfully\n", sat.name);
-
-        // Also send TLE to Flipper
-        uartProtocol.sendTLE(sat.id, tle.line1.c_str(), tle.line2.c_str());
+        USBSerial.printf("Parsed TLE for %s OK\n", idLabel);
+        uartProtocol.sendTLE(idLabel, tle.line1.c_str(), tle.line2.c_str());
       } else {
-        cachedTLEs[i].valid = false;
-        USBSerial.printf("Failed to parse TLE for %s\n", sat.name);
+        USBSerial.printf("Failed to parse TLE for %s\n", idLabel);
       }
     } else {
-      USBSerial.printf("Failed to fetch TLE for %s: %s\n", sat.name,
+      USBSerial.printf("Failed to fetch TLE for %s: %s\n", idLabel,
                        tleFetcher.getLastError().c_str());
-      cachedTLEs[i].valid = false;
     }
-
-    delay(100); // Small delay between requests
+    delay(100);
   }
 
-  // Calculate and send pass predictions
   sendPassPredictions();
-
   uartProtocol.sendDone();
   USBSerial.println("UPDATE complete");
+}
+
+void handleSatList(const char *args) {
+  g_satListCount = 0;
+  const char *p = args;
+  while (*p && g_satListCount < ESP32_MAX_SATS) {
+    while (*p == ' ') p++;
+    if (!*p) break;
+    char *endp = nullptr;
+    unsigned long val = strtoul(p, &endp, 10);
+    if (endp == p) break; // not a number
+    if (val > 0 && val < 1000000UL) {
+      g_satList[g_satListCount++] = (uint32_t)val;
+    }
+    p = endp;
+  }
+  USBSerial.printf("SAT_LIST received: %u sats\n", g_satListCount);
 }
 
 /**

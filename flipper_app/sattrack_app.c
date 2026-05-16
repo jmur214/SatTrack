@@ -35,6 +35,8 @@ static void (*const scene_on_enter_handlers[])(void *) = {
     sattrack_scene_settings_wifi_pass_on_enter,
     sattrack_scene_settings_wifi_scan_on_enter,
     sattrack_scene_settings_wifi_scan_results_on_enter,
+    sattrack_scene_satellites_on_enter,
+    sattrack_scene_satellites_add_custom_on_enter,
     sattrack_scene_about_on_enter,
 };
 
@@ -50,6 +52,8 @@ static bool (*const scene_on_event_handlers[])(void *, SceneManagerEvent) = {
     sattrack_scene_settings_wifi_pass_on_event,
     sattrack_scene_settings_wifi_scan_on_event,
     sattrack_scene_settings_wifi_scan_results_on_event,
+    sattrack_scene_satellites_on_event,
+    sattrack_scene_satellites_add_custom_on_event,
     sattrack_scene_about_on_event,
 };
 
@@ -65,6 +69,8 @@ static void (*const scene_on_exit_handlers[])(void *) = {
     sattrack_scene_settings_wifi_pass_on_exit,
     sattrack_scene_settings_wifi_scan_on_exit,
     sattrack_scene_settings_wifi_scan_results_on_exit,
+    sattrack_scene_satellites_on_exit,
+    sattrack_scene_satellites_add_custom_on_exit,
     sattrack_scene_about_on_exit,
 };
 
@@ -112,7 +118,7 @@ static const NotificationSequence sequence_sattrack_visual_only = {
 // Persisted state (settings + location + Wi-Fi credentials + TLE cache)
 // ============================================================================
 #define SATTRACK_STATE_MAGIC 0x53415431u // 'SAT1'
-#define SATTRACK_STATE_VERSION 2u
+#define SATTRACK_STATE_VERSION 3u
 
 // V1 base — kept stable across versions so we can still read old files and
 // preserve user settings during upgrade.
@@ -128,6 +134,13 @@ typedef struct {
   uint8_t count;
   CachedTLE entries[SATTRACK_MAX_SATELLITES];
 } SatTrackPersistedV2Ext;
+
+// V3 extension — satellite picker state; appended after V2.
+typedef struct {
+  bool catalog_enabled[SATTRACK_CATALOG_MAX];
+  uint8_t custom_count;
+  uint32_t custom_norads[SATTRACK_MAX_CUSTOM];
+} SatTrackPersistedV3Ext;
 
 // Re-parse every cached TLE into the runtime elements array. Called after
 // load and after each successful sync.
@@ -158,11 +171,20 @@ static void sattrack_save_state(SatTrackApp *app) {
     };
     storage_file_write(file, &base, sizeof(base));
 
-    SatTrackPersistedV2Ext ext;
-    memset(&ext, 0, sizeof(ext));
-    ext.count = app->tle_cache_count;
-    memcpy(ext.entries, app->tle_cache, sizeof(ext.entries));
-    storage_file_write(file, &ext, sizeof(ext));
+    SatTrackPersistedV2Ext ext2;
+    memset(&ext2, 0, sizeof(ext2));
+    ext2.count = app->tle_cache_count;
+    memcpy(ext2.entries, app->tle_cache, sizeof(ext2.entries));
+    storage_file_write(file, &ext2, sizeof(ext2));
+
+    SatTrackPersistedV3Ext ext3;
+    memset(&ext3, 0, sizeof(ext3));
+    memcpy(ext3.catalog_enabled, app->catalog_enabled,
+           sizeof(ext3.catalog_enabled));
+    ext3.custom_count = app->custom_count;
+    memcpy(ext3.custom_norads, app->custom_norads,
+           sizeof(ext3.custom_norads));
+    storage_file_write(file, &ext3, sizeof(ext3));
 
     storage_file_close(file);
   } else {
@@ -186,15 +208,29 @@ static void sattrack_load_state(SatTrackApp *app) {
                  (unsigned long)base.version);
 
       if (base.version >= 2) {
-        SatTrackPersistedV2Ext ext;
-        if (storage_file_read(file, &ext, sizeof(ext)) == sizeof(ext)) {
-          app->tle_cache_count = ext.count;
+        SatTrackPersistedV2Ext ext2;
+        if (storage_file_read(file, &ext2, sizeof(ext2)) == sizeof(ext2)) {
+          app->tle_cache_count = ext2.count;
           if (app->tle_cache_count > SATTRACK_MAX_SATELLITES) {
             app->tle_cache_count = SATTRACK_MAX_SATELLITES;
           }
-          memcpy(app->tle_cache, ext.entries, sizeof(app->tle_cache));
+          memcpy(app->tle_cache, ext2.entries, sizeof(app->tle_cache));
           sattrack_reparse_cached_tles(app);
           FURI_LOG_I(TAG, "Loaded %u cached TLEs", app->tle_cache_count);
+        }
+      }
+      if (base.version >= 3) {
+        SatTrackPersistedV3Ext ext3;
+        if (storage_file_read(file, &ext3, sizeof(ext3)) == sizeof(ext3)) {
+          memcpy(app->catalog_enabled, ext3.catalog_enabled,
+                 sizeof(app->catalog_enabled));
+          app->custom_count = ext3.custom_count;
+          if (app->custom_count > SATTRACK_MAX_CUSTOM) {
+            app->custom_count = SATTRACK_MAX_CUSTOM;
+          }
+          memcpy(app->custom_norads, ext3.custom_norads,
+                 sizeof(app->custom_norads));
+          FURI_LOG_I(TAG, "Loaded %u custom sats", app->custom_count);
         }
       }
     } else {
@@ -204,6 +240,18 @@ static void sattrack_load_state(SatTrackApp *app) {
   }
   storage_file_free(file);
   furi_record_close(RECORD_STORAGE);
+}
+
+// Pretty-print a satellite label given the NORAD ID the ESP32 sent on the
+// wire. Falls back to the raw NORAD-ID string for sats not in our catalog
+// (e.g. user-added custom IDs).
+static void sattrack_display_for_norad_str(const char *norad_str, char *out,
+                                           size_t out_size) {
+  uint32_t norad = (uint32_t)strtoul(norad_str, NULL, 10);
+  const CatalogEntry *entry = sat_catalog_lookup(norad);
+  const char *src = (entry != NULL) ? entry->display : norad_str;
+  strncpy(out, src, out_size - 1);
+  out[out_size - 1] = '\0';
 }
 
 // Find or create a CachedTLE entry by short satellite id. Returns index or -1.
@@ -269,7 +317,23 @@ static void sattrack_init_defaults(SatTrackApp *app) {
   memset(app->settings.wifi_ssid, 0, sizeof(app->settings.wifi_ssid));
   memset(app->settings.wifi_pass, 0, sizeof(app->settings.wifi_pass));
 
-  // Initialize satellites
+  // Default catalog: enable the original three sats so a first-boot user can
+  // sync immediately without having to visit the picker.
+  static const uint32_t default_enabled[] = {25544, 48274, 20580};
+  for (uint8_t i = 0; i < SATTRACK_CATALOG_MAX; i++) {
+    app->catalog_enabled[i] = false;
+  }
+  for (uint8_t i = 0; i < SATTRACK_CATALOG_COUNT; i++) {
+    for (size_t j = 0; j < sizeof(default_enabled) / sizeof(default_enabled[0]);
+         j++) {
+      if (SATTRACK_CATALOG[i].norad_id == default_enabled[j]) {
+        app->catalog_enabled[i] = true;
+      }
+    }
+  }
+  app->custom_count = 0;
+
+  // Legacy satellite array (unused by new code; left for compatibility).
   app->satellite_count = 3;
   strncpy(app->satellites[0].name, "ISS", 24);
   app->satellites[0].norad_id = 25544;
@@ -626,6 +690,7 @@ int32_t sattrack_app(void *p) {
 typedef enum {
   MainMenuIndexPasses,
   MainMenuIndexLocation,
+  MainMenuIndexSatellites,
   MainMenuIndexSync,
   MainMenuIndexSettings,
   MainMenuIndexAbout,
@@ -640,6 +705,9 @@ static void sattrack_main_menu_callback(void *context, uint32_t index) {
     break;
   case MainMenuIndexLocation:
     scene_manager_next_scene(app->scene_manager, SatTrackSceneLocation);
+    break;
+  case MainMenuIndexSatellites:
+    scene_manager_next_scene(app->scene_manager, SatTrackSceneSatellites);
     break;
   case MainMenuIndexSync:
     scene_manager_next_scene(app->scene_manager, SatTrackSceneSync);
@@ -670,6 +738,8 @@ void sattrack_scene_main_menu_on_enter(void *context) {
   submenu_add_item(app->submenu, passes_text, MainMenuIndexPasses,
                    sattrack_main_menu_callback, app);
   submenu_add_item(app->submenu, "Location", MainMenuIndexLocation,
+                   sattrack_main_menu_callback, app);
+  submenu_add_item(app->submenu, "Satellites", MainMenuIndexSatellites,
                    sattrack_main_menu_callback, app);
   submenu_add_item(app->submenu, "Sync Now", MainMenuIndexSync,
                    sattrack_main_menu_callback, app);
@@ -1227,6 +1297,32 @@ static int32_t sync_worker_thread(void *context) {
     furi_delay_ms(50);
   }
 
+  // Build SAT_LIST from the picker selection. Catalog-enabled entries first,
+  // then any user-added custom NORAD IDs. ESP32 falls back to defaults if it
+  // never receives a SAT_LIST (e.g. legacy firmware), so this is additive.
+  {
+    char sat_list[256];
+    int written = snprintf(sat_list, sizeof(sat_list), "SAT_LIST");
+    for (uint8_t i = 0;
+         i < SATTRACK_CATALOG_COUNT && written < (int)sizeof(sat_list) - 8;
+         i++) {
+      if (app->catalog_enabled[i]) {
+        written += snprintf(sat_list + written, sizeof(sat_list) - written,
+                            " %lu",
+                            (unsigned long)SATTRACK_CATALOG[i].norad_id);
+      }
+    }
+    for (uint8_t i = 0;
+         i < app->custom_count && written < (int)sizeof(sat_list) - 8; i++) {
+      written += snprintf(sat_list + written, sizeof(sat_list) - written,
+                          " %lu", (unsigned long)app->custom_norads[i]);
+    }
+    if (written > 9) { // anything beyond "SAT_LIST" itself
+      sattrack_uart_send(app, sat_list);
+      furi_delay_ms(50);
+    }
+  }
+
   sattrack_uart_send(app, "REQ UPDATE");
 
   uint32_t start = furi_get_tick();
@@ -1241,7 +1337,9 @@ static int32_t sync_worker_thread(void *context) {
         if (app->pass_count >= SATTRACK_MAX_PASSES) {
           continue;
         }
-        // PASS <name> <aos_unix> <los_unix> <max_el> <aos_az> <los_az>
+        // PASS <id> <aos_unix> <los_unix> <max_el> <aos_az> <los_az>
+        // `id` is the NORAD ID (when ESP32 honored SAT_LIST) or a short tag
+        // like "ISS" (legacy path). Map to a catalog display name for the UI.
         char *ptr = line + 5;
         char *next_space = strchr(ptr, ' ');
         if (!next_space) {
@@ -1249,15 +1347,16 @@ static int32_t sync_worker_thread(void *context) {
           continue;
         }
 
-        size_t name_len = next_space - ptr;
-        if (name_len >= sizeof(((SatellitePass *)0)->sat_name)) {
-          name_len = sizeof(((SatellitePass *)0)->sat_name) - 1;
-        }
+        char raw_id[32];
+        size_t raw_len = next_space - ptr;
+        if (raw_len >= sizeof(raw_id)) raw_len = sizeof(raw_id) - 1;
+        strncpy(raw_id, ptr, raw_len);
+        raw_id[raw_len] = '\0';
 
         SatellitePass *pass = &app->passes[app->pass_count];
         memset(pass, 0, sizeof(*pass));
-        strncpy(pass->sat_name, ptr, name_len);
-        pass->sat_name[name_len] = '\0';
+        sattrack_display_for_norad_str(raw_id, pass->sat_name,
+                                       sizeof(pass->sat_name));
         ptr = next_space + 1;
 
         pass->aos_time = (uint32_t)strtoul(ptr, &ptr, 10);
@@ -1270,8 +1369,8 @@ static int32_t sync_worker_thread(void *context) {
         // applies a 10 deg floor; raising it above that drops faint passes
         // here instead of round-tripping a setting to the board.
         if (pass->max_elevation < app->settings.min_elevation) {
-          FURI_LOG_I(TAG, "Skipping low pass: %.*s max=%.1f < %.1f",
-                     (int)name_len, line + 5, (double)pass->max_elevation,
+          FURI_LOG_I(TAG, "Skipping low pass: %s max=%.1f < %.1f",
+                     pass->sat_name, (double)pass->max_elevation,
                      (double)app->settings.min_elevation);
           ctx->esp32_responded = true;
           continue;
@@ -1287,15 +1386,22 @@ static int32_t sync_worker_thread(void *context) {
         ctx->esp32_responded = true;
       } else if (strncmp(line, "TLE ", 4) == 0 ||
                  strncmp(line, "TLE2 ", 5) == 0) {
-        // Format: "TLE <sat_id> <line1>" or "TLE2 <sat_id> <line2>"
+        // Format: "TLE <id> <line1>" or "TLE2 <id> <line2>". `id` is the
+        // NORAD ID (when ESP32 honored SAT_LIST) or a short tag like "ISS"
+        // (legacy). Cache slot is keyed by display name.
         bool is_line2 = (line[3] == '2');
         char *p = line + (is_line2 ? 5 : 4);
         char *sp = strchr(p, ' ');
         if (sp) {
           *sp = '\0';
-          const char *sat_id = p;
+          char display[25];
+          sattrack_display_for_norad_str(p, display, sizeof(display));
+          uint32_t parsed_norad = (uint32_t)strtoul(p, NULL, 10);
           const char *tle_line = sp + 1;
-          int8_t slot = sattrack_tle_cache_slot(app, sat_id);
+          int8_t slot = sattrack_tle_cache_slot(app, display);
+          if (slot >= 0 && parsed_norad > 0) {
+            app->tle_cache[slot].norad_id = parsed_norad;
+          }
           if (slot >= 0) {
             char *dst = is_line2 ? app->tle_cache[slot].line2
                                  : app->tle_cache[slot].line1;
@@ -1311,7 +1417,7 @@ static int32_t sync_worker_thread(void *context) {
                                  app->tle_cache[slot].line2,
                                  &app->tle_elements[slot])) {
                 app->tle_elements_valid[slot] = true;
-                FURI_LOG_I(TAG, "Cached + parsed TLE for %s", sat_id);
+                FURI_LOG_I(TAG, "Cached + parsed TLE for %s", display);
               }
             }
           }
@@ -1863,4 +1969,136 @@ bool sattrack_scene_settings_wifi_scan_results_on_event(
 void sattrack_scene_settings_wifi_scan_results_on_exit(void *context) {
   SatTrackApp *app = context;
   submenu_reset(app->submenu);
+}
+
+// ============================================================================
+// SCENE: Satellites (catalog picker)
+// ============================================================================
+
+// Submenu index encoding:
+//   0..(CATALOG_COUNT-1)               -> catalog entry toggle
+//   CATALOG_COUNT..CATALOG_COUNT+N-1   -> custom entry (click removes)
+//   SATELLITES_ADD_CUSTOM_INDEX        -> open the add-custom scene
+#define SATELLITES_ADD_CUSTOM_INDEX 0xFE
+
+static void sattrack_satellites_callback(void *context, uint32_t index);
+
+static void sattrack_satellites_populate(SatTrackApp *app) {
+  submenu_reset(app->submenu);
+  submenu_set_header(app->submenu, "Satellites");
+
+  char label[40];
+  for (uint8_t i = 0; i < SATTRACK_CATALOG_COUNT; i++) {
+    snprintf(label, sizeof(label), "[%c] %s",
+             app->catalog_enabled[i] ? 'X' : ' ',
+             SATTRACK_CATALOG[i].display);
+    submenu_add_item(app->submenu, label, i, sattrack_satellites_callback, app);
+  }
+  for (uint8_t i = 0; i < app->custom_count; i++) {
+    snprintf(label, sizeof(label), "[X] #%lu",
+             (unsigned long)app->custom_norads[i]);
+    submenu_add_item(app->submenu, label,
+                     (uint32_t)(SATTRACK_CATALOG_COUNT + i),
+                     sattrack_satellites_callback, app);
+  }
+  submenu_add_item(app->submenu, "+ Add NORAD ID", SATELLITES_ADD_CUSTOM_INDEX,
+                   sattrack_satellites_callback, app);
+}
+
+static void sattrack_satellites_callback(void *context, uint32_t index) {
+  SatTrackApp *app = context;
+
+  if (index == SATELLITES_ADD_CUSTOM_INDEX) {
+    scene_manager_next_scene(app->scene_manager,
+                             SatTrackSceneSatellitesAddCustom);
+    return;
+  }
+
+  if (index < SATTRACK_CATALOG_COUNT) {
+    app->catalog_enabled[index] = !app->catalog_enabled[index];
+  } else {
+    // Tap on a custom entry removes it (no separate delete UX).
+    uint8_t custom_idx = (uint8_t)(index - SATTRACK_CATALOG_COUNT);
+    if (custom_idx < app->custom_count) {
+      for (uint8_t i = custom_idx; i + 1 < app->custom_count; i++) {
+        app->custom_norads[i] = app->custom_norads[i + 1];
+      }
+      app->custom_count--;
+    }
+  }
+
+  uint32_t selected = submenu_get_selected_item(app->submenu);
+  sattrack_satellites_populate(app);
+  submenu_set_selected_item(app->submenu, selected);
+}
+
+void sattrack_scene_satellites_on_enter(void *context) {
+  SatTrackApp *app = context;
+  sattrack_satellites_populate(app);
+  view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewSubmenu);
+}
+
+bool sattrack_scene_satellites_on_event(void *context, SceneManagerEvent event) {
+  UNUSED(context);
+  UNUSED(event);
+  return false;
+}
+
+void sattrack_scene_satellites_on_exit(void *context) {
+  SatTrackApp *app = context;
+  submenu_reset(app->submenu);
+  sattrack_save_state(app);
+}
+
+// ============================================================================
+// SCENE: Satellites — Add Custom NORAD ID
+// ============================================================================
+
+static void sattrack_satellites_add_custom_callback(void *context) {
+  SatTrackApp *app = context;
+  uint32_t norad = (uint32_t)strtoul(app->text_buffer, NULL, 10);
+  if (norad > 0 && norad < 1000000u &&
+      app->custom_count < SATTRACK_MAX_CUSTOM) {
+    // Reject duplicates (catalog or custom).
+    bool already = false;
+    for (uint8_t i = 0; i < SATTRACK_CATALOG_COUNT; i++) {
+      if (SATTRACK_CATALOG[i].norad_id == norad) {
+        already = true;
+        break;
+      }
+    }
+    for (uint8_t i = 0; !already && i < app->custom_count; i++) {
+      if (app->custom_norads[i] == norad) {
+        already = true;
+        break;
+      }
+    }
+    if (!already) {
+      app->custom_norads[app->custom_count++] = norad;
+    }
+  }
+  scene_manager_previous_scene(app->scene_manager);
+}
+
+void sattrack_scene_satellites_add_custom_on_enter(void *context) {
+  SatTrackApp *app = context;
+  text_input_reset(app->text_input);
+  text_input_set_header_text(app->text_input, "NORAD catalog number");
+  app->text_buffer[0] = '\0';
+  text_input_set_result_callback(
+      app->text_input, sattrack_satellites_add_custom_callback, app,
+      app->text_buffer, sizeof(app->text_buffer), true);
+  view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewTextInput);
+}
+
+bool sattrack_scene_satellites_add_custom_on_event(void *context,
+                                                   SceneManagerEvent event) {
+  UNUSED(context);
+  UNUSED(event);
+  return false;
+}
+
+void sattrack_scene_satellites_add_custom_on_exit(void *context) {
+  SatTrackApp *app = context;
+  text_input_reset(app->text_input);
 }

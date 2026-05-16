@@ -126,6 +126,13 @@ public:
    */
   void onScanRequest(void (*callback)(void));
 
+  /**
+   * @brief Set callback for SAT_LIST command. Args is the space-separated
+   *        NORAD-ID string (without the "SAT_LIST" prefix), e.g. "25544 43017".
+   * @param callback Function to call when SAT_LIST is received
+   */
+  void onSatList(void (*callback)(const char *args));
+
 private:
   HardwareSerial &_serial;
   char _rxBuffer[256];
@@ -139,6 +146,7 @@ private:
   void (*_onWifiSSID)(const char *);
   void (*_onWifiPass)(const char *);
   void (*_onScan)(void);
+  void (*_onSatList)(const char *);
 
   void processLine(const char *line);
 };

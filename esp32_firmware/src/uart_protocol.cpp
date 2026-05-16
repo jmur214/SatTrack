@@ -11,7 +11,8 @@
 UARTProtocol::UARTProtocol(HardwareSerial &serial)
     : _serial(serial), _rxBufferPos(0), _onUpdate(nullptr), _onTLE(nullptr),
       _onTime(nullptr), _onGeo(nullptr), _onLocation(nullptr),
-      _onWifiSSID(nullptr), _onWifiPass(nullptr), _onScan(nullptr) {
+      _onWifiSSID(nullptr), _onWifiPass(nullptr), _onScan(nullptr),
+      _onSatList(nullptr) {
   memset(_rxBuffer, 0, sizeof(_rxBuffer));
 }
 
@@ -80,6 +81,13 @@ void UARTProtocol::processLine(const char *line) {
     if (_onScan) {
       _onScan();
     }
+  } else if (strncmp(line, "SAT_LIST", 8) == 0) {
+    const char *args = line + 8;
+    while (*args == ' ') args++; // Skip the leading space(s).
+    if (_onSatList) {
+      _onSatList(args);
+    }
+    sendAck();
   } else if (strncmp(line, "WIFI_SSID ", 10) == 0) {
     if (_onWifiSSID) {
       _onWifiSSID(line + 10);
@@ -169,3 +177,7 @@ void UARTProtocol::onWifiPass(void (*callback)(const char *)) {
 }
 
 void UARTProtocol::onScanRequest(void (*callback)(void)) { _onScan = callback; }
+
+void UARTProtocol::onSatList(void (*callback)(const char *)) {
+  _onSatList = callback;
+}
