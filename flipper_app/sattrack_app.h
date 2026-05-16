@@ -186,6 +186,10 @@ typedef struct {
   Sgp4LookAngles live_track_angles;
   bool live_track_have_data;
   bool live_track_show_doppler; // OK toggles tracking <-> Doppler
+  // Sub-GHz "listen" mode driven by long-press OK from the live-track view.
+  bool live_track_listening;     // CC1101 currently held + tuned
+  int live_track_rssi;           // dBm, sampled each timer tick
+  uint32_t live_track_listen_hz; // current tuned frequency
 
   // UART
   FuriStreamBuffer *uart_rx_stream;

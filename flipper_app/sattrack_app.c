@@ -7,6 +7,7 @@
 #include <datetime/datetime.h>
 #include <furi_hal_serial.h>
 #include <furi_hal_serial_control.h>
+#include <furi_hal_subghz.h>
 #include <gui/canvas.h>
 #include <stdlib.h>
 #include <string.h>
@@ -503,6 +504,9 @@ typedef struct {
 static void sattrack_skychart_draw(Canvas *canvas, void *model_ptr);
 static void sattrack_live_track_draw(Canvas *canvas, void *model_ptr);
 static bool sattrack_live_track_input(InputEvent *event, void *context);
+static const CatalogEntry *sattrack_live_track_catalog(SatTrackApp *app);
+static uint32_t sattrack_doppler_rx_hz(const SatTrackApp *app,
+                                       uint32_t f_emitted);
 
 static SatTrackApp *sattrack_app_alloc(void) {
   SatTrackApp *app = malloc(sizeof(SatTrackApp));
@@ -2214,8 +2218,57 @@ static void sattrack_live_track_timer_cb(void *context) {
     app->live_track_angles = a;
     app->live_track_have_data = true;
   }
+
+  // While listening: retune to the live Doppler-shifted frequency and read
+  // the latest RSSI. CC1101 stays in RX between ticks.
+  if (app->live_track_listening) {
+    const CatalogEntry *e = sattrack_live_track_catalog(app);
+    if (e && e->downlink_hz > 0) {
+      uint32_t freq = sattrack_doppler_rx_hz(app, e->downlink_hz);
+      if (freq > 0 && furi_hal_subghz_is_frequency_valid(freq)) {
+        furi_hal_subghz_set_frequency(freq);
+        app->live_track_listen_hz = freq;
+      }
+    }
+    app->live_track_rssi = (int)furi_hal_subghz_get_rssi();
+  }
+
   with_view_model(app->live_track_view, LiveTrackModel * m, { UNUSED(m); },
                   true);
+}
+
+// Compute the Doppler-shifted downlink frequency at the current rangeRate.
+static uint32_t sattrack_doppler_rx_hz(const SatTrackApp *app,
+                                       uint32_t f_emitted) {
+  double rr = app->live_track_angles.rangeRate;
+  double f = (double)f_emitted * (1.0 - rr / SGP4_LIGHT_SPEED_KMS);
+  if (f < 1.0) return 0;
+  return (uint32_t)f;
+}
+
+// Begin tuning the CC1101 to the live Doppler frequency. Returns false if
+// the band is rejected by the firmware (regional restriction etc.).
+static bool sattrack_listen_start(SatTrackApp *app, uint32_t freq) {
+  if (!furi_hal_subghz_is_frequency_valid(freq)) {
+    FURI_LOG_W(TAG, "Frequency %lu out of CC1101 range/region",
+               (unsigned long)freq);
+    return false;
+  }
+  furi_hal_subghz_reset();
+  furi_hal_subghz_idle();
+  furi_hal_subghz_set_frequency_and_path(freq);
+  furi_hal_subghz_rx();
+  app->live_track_listening = true;
+  app->live_track_listen_hz = freq;
+  return true;
+}
+
+static void sattrack_listen_stop(SatTrackApp *app) {
+  if (!app->live_track_listening) return;
+  furi_hal_subghz_idle();
+  furi_hal_subghz_sleep();
+  app->live_track_listening = false;
+  app->live_track_rssi = -120;
 }
 
 // Catalog entry for the currently tracked sat (NULL if not in catalog or
@@ -2229,15 +2282,31 @@ static const CatalogEntry *sattrack_live_track_catalog(SatTrackApp *app) {
 
 static bool sattrack_live_track_input(InputEvent *event, void *context) {
   SatTrackApp *app = context;
+  const CatalogEntry *e = sattrack_live_track_catalog(app);
+  if (!e || e->downlink_hz == 0) {
+    return false; // No Doppler/listen actions available for this sat.
+  }
+
   if (event->type == InputTypeShort && event->key == InputKeyOk) {
-    // Only toggle into Doppler mode if this sat has a known downlink.
-    const CatalogEntry *e = sattrack_live_track_catalog(app);
-    if (e && e->downlink_hz > 0) {
-      app->live_track_show_doppler = !app->live_track_show_doppler;
-      with_view_model(app->live_track_view, LiveTrackModel * m, { UNUSED(m); },
-                      true);
-      return true;
+    app->live_track_show_doppler = !app->live_track_show_doppler;
+    with_view_model(app->live_track_view, LiveTrackModel * m, { UNUSED(m); },
+                    true);
+    return true;
+  }
+
+  if (event->type == InputTypeLong && event->key == InputKeyOk) {
+    // Long-press OK toggles CC1101 listen mode at the live Doppler frequency.
+    if (app->live_track_listening) {
+      sattrack_listen_stop(app);
+    } else {
+      uint32_t freq = sattrack_doppler_rx_hz(app, e->downlink_hz);
+      if (freq > 0) {
+        sattrack_listen_start(app, freq);
+      }
     }
+    with_view_model(app->live_track_view, LiveTrackModel * m, { UNUSED(m); },
+                    true);
+    return true;
   }
   return false;
 }
@@ -2260,8 +2329,10 @@ static void sattrack_live_track_draw(Canvas *canvas, void *model_ptr) {
   const CatalogEntry *cat = sattrack_live_track_catalog(app);
   canvas_set_font(canvas, FontSecondary);
   if (cat && cat->downlink_hz > 0) {
-    canvas_draw_str_aligned(canvas, 126, 10, AlignRight, AlignBottom,
-                            app->live_track_show_doppler ? "DOP" : "AZ/EL");
+    const char *tag = app->live_track_listening
+                          ? "RX"
+                          : (app->live_track_show_doppler ? "DOP" : "AZ/EL");
+    canvas_draw_str_aligned(canvas, 126, 10, AlignRight, AlignBottom, tag);
   }
 
   if (!app->live_track_have_data) {
@@ -2303,19 +2374,40 @@ static void sattrack_live_track_draw(Canvas *canvas, void *model_ptr) {
     canvas_draw_str(canvas, 2, 60, buf);
   }
 
-  // Compass arrow always present on the right.
-  const int cx = 96, cy = 36, r = 20;
-  canvas_draw_circle(canvas, cx, cy, r);
-  canvas_draw_str_aligned(canvas, cx, cy - r - 1, AlignCenter, AlignBottom, "N");
+  // Right side: compass arrow normally, but listen-mode shows the RSSI bar
+  // + actual tuned frequency so the radio integration is visible.
+  if (app->live_track_listening) {
+    canvas_draw_str_aligned(canvas, 96, 24, AlignCenter, AlignTop, "Listen");
+    char fbuf[20];
+    snprintf(fbuf, sizeof(fbuf), "%.4f", (double)app->live_track_listen_hz /
+                                             1.0e6);
+    canvas_draw_str_aligned(canvas, 96, 34, AlignCenter, AlignTop, fbuf);
 
-  if (app->live_track_angles.elevation > 0) {
-    double az_rad = app->live_track_angles.azimuth * (M_PI / 180.0);
-    int ex = cx + (int)(r * sin(az_rad) + 0.5);
-    int ey = cy - (int)(r * cos(az_rad) + 0.5);
-    canvas_draw_line(canvas, cx, cy, ex, ey);
-    canvas_draw_disc(canvas, ex, ey, 2);
+    // RSSI bar: range roughly -120..-20 dBm -> 0..50px wide.
+    int rssi = app->live_track_rssi;
+    int filled = rssi + 120;
+    if (filled < 0) filled = 0;
+    if (filled > 50) filled = 50;
+    canvas_draw_frame(canvas, 70, 50, 52, 8);
+    canvas_draw_box(canvas, 71, 51, filled, 6);
+    snprintf(fbuf, sizeof(fbuf), "%d dBm", rssi);
+    canvas_draw_str_aligned(canvas, 96, 64, AlignCenter, AlignBottom, fbuf);
   } else {
-    canvas_draw_str_aligned(canvas, cx, cy, AlignCenter, AlignCenter, "below");
+    const int cx = 96, cy = 36, r = 20;
+    canvas_draw_circle(canvas, cx, cy, r);
+    canvas_draw_str_aligned(canvas, cx, cy - r - 1, AlignCenter, AlignBottom,
+                            "N");
+
+    if (app->live_track_angles.elevation > 0) {
+      double az_rad = app->live_track_angles.azimuth * (M_PI / 180.0);
+      int ex = cx + (int)(r * sin(az_rad) + 0.5);
+      int ey = cy - (int)(r * cos(az_rad) + 0.5);
+      canvas_draw_line(canvas, cx, cy, ex, ey);
+      canvas_draw_disc(canvas, ex, ey, 2);
+    } else {
+      canvas_draw_str_aligned(canvas, cx, cy, AlignCenter, AlignCenter,
+                              "below");
+    }
   }
 }
 
@@ -2323,6 +2415,9 @@ void sattrack_scene_live_track_on_enter(void *context) {
   SatTrackApp *app = context;
   app->live_track_have_data = false;
   app->live_track_show_doppler = false;
+  app->live_track_listening = false;
+  app->live_track_rssi = -120;
+  app->live_track_listen_hz = 0;
 
   if (!app->live_track_timer) {
     app->live_track_timer = furi_timer_alloc(
@@ -2345,5 +2440,8 @@ void sattrack_scene_live_track_on_exit(void *context) {
   SatTrackApp *app = context;
   if (app->live_track_timer) {
     furi_timer_stop(app->live_track_timer);
+  }
+  if (app->live_track_listening) {
+    sattrack_listen_stop(app);
   }
 }
