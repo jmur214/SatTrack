@@ -284,6 +284,41 @@ void sgp4_look_angles(const Sgp4Position *pos, const Sgp4Observer *observer,
   }
 }
 
+// ---- Sun elevation ---------------------------------------------------------
+
+double sgp4_sun_elevation_deg(uint32_t unixTime, double lat_deg,
+                              double lon_deg) {
+  // Days since J2000 (Jan 1.5 2000 TT, JD 2451545.0). UTC≈TT for this precision.
+  double n = (double)unixTime / 86400.0 + 2440587.5 - 2451545.0;
+
+  double L = fmod(280.460 + 0.9856474 * n, 360.0);
+  if (L < 0) L += 360.0;
+  double g_deg = fmod(357.528 + 0.9856003 * n, 360.0);
+  if (g_deg < 0) g_deg += 360.0;
+  double g_rad = g_deg * SGP4_DEG_TO_RAD;
+
+  double lambda_deg = L + 1.915 * sin(g_rad) + 0.020 * sin(2.0 * g_rad);
+  double lambda_rad = lambda_deg * SGP4_DEG_TO_RAD;
+  double eps_rad = (23.439 - 0.0000004 * n) * SGP4_DEG_TO_RAD;
+
+  double alpha_rad =
+      atan2(cos(eps_rad) * sin(lambda_rad), cos(lambda_rad));
+  double delta_rad = asin(sin(eps_rad) * sin(lambda_rad));
+
+  double gmst_hours = fmod(18.697374558 + 24.06570982441908 * n, 24.0);
+  if (gmst_hours < 0) gmst_hours += 24.0;
+  double lst_hours = gmst_hours + lon_deg / 15.0;
+  double alpha_hours = alpha_rad / SGP4_DEG_TO_RAD / 15.0;
+  double ha_rad = (lst_hours - alpha_hours) * 15.0 * SGP4_DEG_TO_RAD;
+
+  double lat_rad = lat_deg * SGP4_DEG_TO_RAD;
+  double sin_alt = sin(lat_rad) * sin(delta_rad) +
+                   cos(lat_rad) * cos(delta_rad) * cos(ha_rad);
+  if (sin_alt > 1.0) sin_alt = 1.0;
+  if (sin_alt < -1.0) sin_alt = -1.0;
+  return asin(sin_alt) * SGP4_RAD_TO_DEG;
+}
+
 // ---- Convenience -----------------------------------------------------------
 
 bool sgp4_compute_now(const Sgp4Elements *elements,

@@ -40,6 +40,7 @@ static void (*const scene_on_enter_handlers[])(void *) = {
     sattrack_scene_satellites_add_custom_on_enter,
     sattrack_scene_live_track_pick_on_enter,
     sattrack_scene_live_track_on_enter,
+    sattrack_scene_radio_pick_on_enter,
     sattrack_scene_about_on_enter,
 };
 
@@ -59,6 +60,7 @@ static bool (*const scene_on_event_handlers[])(void *, SceneManagerEvent) = {
     sattrack_scene_satellites_add_custom_on_event,
     sattrack_scene_live_track_pick_on_event,
     sattrack_scene_live_track_on_event,
+    sattrack_scene_radio_pick_on_event,
     sattrack_scene_about_on_event,
 };
 
@@ -78,6 +80,7 @@ static void (*const scene_on_exit_handlers[])(void *) = {
     sattrack_scene_satellites_add_custom_on_exit,
     sattrack_scene_live_track_pick_on_exit,
     sattrack_scene_live_track_on_exit,
+    sattrack_scene_radio_pick_on_exit,
     sattrack_scene_about_on_exit,
 };
 
@@ -415,16 +418,19 @@ static void sattrack_generate_demo_passes(SatTrackApp *app) {
   app->elapsed_seconds = 0;
   app->pass_count = 0;
 
+  // Signed offset so the first demo pass can start in the past (currently
+  // active) — useful for demoing the overhead-now experience without
+  // waiting for a real satellite to fly over.
   struct {
     const char *name;
-    uint32_t aos_offset;
+    int32_t aos_offset;
     uint32_t duration;
     float max_el;
     float aos_az;
     float los_az;
   } demo[] = {
+      {"ISS", -60, 300, 67.0f, 315.0f, 135.0f},       // active right now
       {"ISS", 2700, 360, 72.0f, 315.0f, 135.0f},      // 45 min, NW->SE
-      {"ISS", 7200, 360, 45.0f, 225.0f, 45.0f},       // 2h,    SW->NE
       {"Tiangong", 12600, 300, 58.0f, 270.0f, 90.0f}, // 3.5h,  W->E
       {"Hubble", 18000, 240, 32.0f, 180.0f, 0.0f},    // 5h,    S->N
   };
@@ -435,7 +441,7 @@ static void sattrack_generate_demo_passes(SatTrackApp *app) {
     SatellitePass *p = &app->passes[app->pass_count++];
     strncpy(p->sat_name, demo[i].name, sizeof(p->sat_name) - 1);
     p->sat_name[sizeof(p->sat_name) - 1] = '\0';
-    p->aos_time = now + demo[i].aos_offset;
+    p->aos_time = (uint32_t)((int64_t)now + demo[i].aos_offset);
     p->los_time = p->aos_time + demo[i].duration;
     p->max_elevation = demo[i].max_el;
     p->aos_azimuth = demo[i].aos_az;
@@ -725,7 +731,7 @@ int32_t sattrack_app(void *p) {
 
 typedef enum {
   MainMenuIndexPasses,
-  MainMenuIndexLiveTrack,
+  MainMenuIndexRadio,
   MainMenuIndexLocation,
   MainMenuIndexSatellites,
   MainMenuIndexSync,
@@ -740,8 +746,8 @@ static void sattrack_main_menu_callback(void *context, uint32_t index) {
   case MainMenuIndexPasses:
     scene_manager_next_scene(app->scene_manager, SatTrackScenePassesList);
     break;
-  case MainMenuIndexLiveTrack:
-    scene_manager_next_scene(app->scene_manager, SatTrackSceneLiveTrackPick);
+  case MainMenuIndexRadio:
+    scene_manager_next_scene(app->scene_manager, SatTrackSceneRadioPick);
     break;
   case MainMenuIndexLocation:
     scene_manager_next_scene(app->scene_manager, SatTrackSceneLocation);
@@ -777,7 +783,7 @@ void sattrack_scene_main_menu_on_enter(void *context) {
 
   submenu_add_item(app->submenu, passes_text, MainMenuIndexPasses,
                    sattrack_main_menu_callback, app);
-  submenu_add_item(app->submenu, "Live Track", MainMenuIndexLiveTrack,
+  submenu_add_item(app->submenu, "Radio", MainMenuIndexRadio,
                    sattrack_main_menu_callback, app);
   submenu_add_item(app->submenu, "Location", MainMenuIndexLocation,
                    sattrack_main_menu_callback, app);
@@ -808,8 +814,27 @@ void sattrack_scene_main_menu_on_exit(void *context) {
 // SCENE: Passes List
 // ============================================================================
 
-// Sentinel index for "no passes -> go to sync" prompt
+// Index encoding for the merged Passes list:
+//   0..15            -> overhead-now rows, value = tle_cache index
+//   16..16+pass_count-> upcoming pass rows, value = pass_index + 16
+//   PASSES_LIST_SYNC_NOW_INDEX -> empty-list "Sync Now" prompt
+#define PASSES_LIST_OVERHEAD_BASE 0
+#define PASSES_LIST_PASS_BASE 16
 #define PASSES_LIST_SYNC_NOW_INDEX 0xFE
+
+// Visibility glyph based on sun elevation at the observer at the given time.
+// Returns ASCII chars since Flipper's font may not render Unicode reliably.
+//   '*' visible (sun below civil-twilight horizon, sat sunlit assumed)
+//   '~' twilight (sun between 0 and -6 deg)
+//   ' ' daytime (no marker — observer can't see it visually)
+static char sattrack_visibility_glyph(uint32_t unix_time, float lat, float lon) {
+  if (unix_time == 0) return ' ';
+  double sun_el =
+      sgp4_sun_elevation_deg(unix_time, (double)lat, (double)lon);
+  if (sun_el < -6.0) return '*';
+  if (sun_el < 0.0) return '~';
+  return ' ';
+}
 
 static void sattrack_passes_list_callback(void *context, uint32_t index) {
   SatTrackApp *app = context;
@@ -817,54 +842,78 @@ static void sattrack_passes_list_callback(void *context, uint32_t index) {
     scene_manager_next_scene(app->scene_manager, SatTrackSceneSync);
     return;
   }
-  if (index >= app->pass_count) {
+  if (index >= PASSES_LIST_PASS_BASE) {
+    uint8_t pass_idx = (uint8_t)(index - PASSES_LIST_PASS_BASE);
+    if (pass_idx >= app->pass_count) return;
+    app->selected_pass = pass_idx;
+    scene_manager_next_scene(app->scene_manager, SatTrackScenePassDetail);
     return;
   }
-  app->selected_pass = (uint8_t)index;
-  scene_manager_next_scene(app->scene_manager, SatTrackScenePassDetail);
-}
-
-// Format one passes-list line for pass[i]. Returns whether the pass should be
-// shown at all (false = skip; pass already fully in the past).
-static bool sattrack_format_pass_list_item(SatTrackApp *app, uint8_t i,
-                                           char *out, size_t out_size) {
-  SatellitePass *pass = &app->passes[i];
-  uint32_t now = sattrack_now_unix(app);
-
-  if (now != 0 && now >= pass->los_time) {
-    return false; // past
-  }
-
-  if (now != 0 && now >= pass->aos_time) {
-    snprintf(out, out_size, "%s NOW (%d deg)", pass->sat_name,
-             (int)pass->max_elevation);
-    return true;
-  }
-
-  uint32_t time_until = 0;
-  if (now != 0 && pass->aos_time > now) {
-    time_until = pass->aos_time - now;
-  }
-  char countdown[16];
-  sattrack_format_countdown(time_until, countdown, sizeof(countdown));
-  snprintf(out, out_size, "%s in %s (%d deg)", pass->sat_name, countdown,
-           (int)pass->max_elevation);
-  return true;
+  // Overhead row: jump to Live Track scene with AZ/EL mode (state=0).
+  uint8_t cache_idx = (uint8_t)index;
+  if (cache_idx >= app->tle_cache_count) return;
+  app->live_track_tle_index = cache_idx;
+  app->live_track_have_data = false;
+  scene_manager_set_scene_state(app->scene_manager, SatTrackSceneLiveTrack, 0);
+  scene_manager_next_scene(app->scene_manager, SatTrackSceneLiveTrack);
 }
 
 static void sattrack_passes_list_populate(SatTrackApp *app) {
   submenu_reset(app->submenu);
-  submenu_set_header(app->submenu, "Upcoming Passes");
+  submenu_set_header(app->submenu, "Passes");
 
   uint8_t shown = 0;
+  uint32_t now = sattrack_now_unix(app);
+  Sgp4Observer obs = {app->location.latitude, app->location.longitude,
+                      app->location.altitude};
+
+  // Section 1: currently-overhead satellites. Only meaningful if we have a
+  // current-time reference and parsed TLEs.
+  if (now != 0) {
+    for (uint8_t i = 0; i < app->tle_cache_count; i++) {
+      if (!app->tle_elements_valid[i]) continue;
+      Sgp4LookAngles a;
+      if (!sgp4_compute_now(&app->tle_elements[i], &obs, now, &a)) continue;
+      if (a.elevation <= 0.0) continue;
+      char glyph = sattrack_visibility_glyph(now, app->location.latitude,
+                                             app->location.longitude);
+      char item_text[48];
+      snprintf(item_text, sizeof(item_text), "%c %s NOW El %d Az %d", glyph,
+               app->tle_cache[i].name, (int)a.elevation, (int)a.azimuth);
+      submenu_add_item(app->submenu, item_text,
+                       PASSES_LIST_OVERHEAD_BASE + i,
+                       sattrack_passes_list_callback, app);
+      shown++;
+    }
+  }
+
+  // Section 2: passes. Each row corresponds to one entry in app->passes[];
+  // currently-active passes (now in [aos, los)) are tagged "NOW" instead of
+  // a countdown so the user sees them at the top of the chronological list.
   if (app->pass_count > 0) {
     for (uint8_t i = 0; i < app->pass_count && i < SATTRACK_MAX_PASSES; i++) {
-      char item_text[48];
-      if (!sattrack_format_pass_list_item(app, i, item_text,
-                                          sizeof(item_text))) {
-        continue;
+      SatellitePass *pass = &app->passes[i];
+      if (now != 0 && now >= pass->los_time) continue; // past
+
+      char status[16];
+      uint32_t glyph_time = pass->aos_time;
+      if (now != 0 && now >= pass->aos_time) {
+        snprintf(status, sizeof(status), "NOW");
+        glyph_time = now;
+      } else {
+        uint32_t time_until = (now != 0 && pass->aos_time > now)
+                                  ? pass->aos_time - now
+                                  : 0;
+        sattrack_format_countdown(time_until, status, sizeof(status));
       }
-      submenu_add_item(app->submenu, item_text, i,
+      char glyph = sattrack_visibility_glyph(glyph_time,
+                                             app->location.latitude,
+                                             app->location.longitude);
+      char item_text[48];
+      snprintf(item_text, sizeof(item_text), "%c %s %s %d\xB0", glyph,
+               pass->sat_name, status, (int)pass->max_elevation);
+      submenu_add_item(app->submenu, item_text,
+                       PASSES_LIST_PASS_BASE + i,
                        sattrack_passes_list_callback, app);
       shown++;
     }
@@ -1008,15 +1057,37 @@ static void sattrack_skychart_update_live(SatTrackApp *app) {
   if (now == 0 || now < pass->aos_time || now >= pass->los_time) {
     return;
   }
-  int slot = sattrack_find_elements_for(app, pass->sat_name);
-  if (slot < 0) return;
 
-  Sgp4Observer obs = {app->location.latitude, app->location.longitude,
-                      app->location.altitude};
-  Sgp4LookAngles angles;
-  if (sgp4_compute_now(&app->tle_elements[slot], &obs, now, &angles)) {
-    app->skychart_live_az = (float)angles.azimuth;
-    app->skychart_live_el = (float)angles.elevation;
+  int slot = sattrack_find_elements_for(app, pass->sat_name);
+  if (slot >= 0) {
+    Sgp4Observer obs = {app->location.latitude, app->location.longitude,
+                        app->location.altitude};
+    Sgp4LookAngles angles;
+    if (sgp4_compute_now(&app->tle_elements[slot], &obs, now, &angles) &&
+        angles.elevation > 0.0) {
+      app->skychart_live_az = (float)angles.azimuth;
+      app->skychart_live_el = (float)angles.elevation;
+      app->skychart_live_valid = true;
+      return;
+    }
+  }
+
+  // Fallback for demo passes / cases where real propagation is unavailable
+  // or sub-horizon: synthesize a position by interpolating between AOS, peak
+  // (at midpoint), and LOS. Elevation follows sin(pi * t) for a smooth arc.
+  if (pass->los_time > pass->aos_time) {
+    double t = (double)(now - pass->aos_time) /
+               (double)(pass->los_time - pass->aos_time);
+    double el = sin(M_PI * t) * (double)pass->max_elevation;
+    double aoa = pass->aos_azimuth, loa = pass->los_azimuth;
+    double diff = loa - aoa;
+    if (diff > 180.0) diff -= 360.0;
+    if (diff < -180.0) diff += 360.0;
+    double az = aoa + diff * t;
+    if (az < 0) az += 360.0;
+    if (az >= 360.0) az -= 360.0;
+    app->skychart_live_az = (float)az;
+    app->skychart_live_el = (float)el;
     app->skychart_live_valid = true;
   }
 }
@@ -2465,7 +2536,11 @@ static void sattrack_live_track_draw(Canvas *canvas, void *model_ptr) {
 void sattrack_scene_live_track_on_enter(void *context) {
   SatTrackApp *app = context;
   app->live_track_have_data = false;
-  app->live_track_show_doppler = false;
+  // Scene state == 1 means we were entered from the Radio menu and want
+  // to start in Doppler-frequency mode. State 0 (default) starts in AZ/EL.
+  uint32_t state =
+      scene_manager_get_scene_state(app->scene_manager, SatTrackSceneLiveTrack);
+  app->live_track_show_doppler = (state == 1);
   app->live_track_listening = false;
   app->live_track_rssi = -120;
   app->live_track_listen_hz = 0;
@@ -2495,4 +2570,51 @@ void sattrack_scene_live_track_on_exit(void *context) {
   if (app->live_track_listening) {
     sattrack_listen_stop(app);
   }
+}
+
+// ============================================================================
+// SCENE: Radio — pick a ham satellite to track in Doppler / Listen mode
+// ============================================================================
+
+static void sattrack_radio_pick_callback(void *context, uint32_t index) {
+  SatTrackApp *app = context;
+  if (index >= SATTRACK_MAX_SATELLITES) return;
+  if (!app->tle_elements_valid[index]) return;
+  app->live_track_tle_index = (uint8_t)index;
+  app->live_track_have_data = false;
+  // State == 1 -> Live Track scene starts in Doppler-frequency mode.
+  scene_manager_set_scene_state(app->scene_manager, SatTrackSceneLiveTrack, 1);
+  scene_manager_next_scene(app->scene_manager, SatTrackSceneLiveTrack);
+}
+
+void sattrack_scene_radio_pick_on_enter(void *context) {
+  SatTrackApp *app = context;
+  submenu_reset(app->submenu);
+  submenu_set_header(app->submenu, "Radio");
+
+  uint8_t shown = 0;
+  for (uint8_t i = 0; i < app->tle_cache_count; i++) {
+    if (!app->tle_elements_valid[i]) continue;
+    const CatalogEntry *e = sat_catalog_lookup(app->tle_cache[i].norad_id);
+    if (!e || e->downlink_hz == 0) continue;
+    submenu_add_item(app->submenu, app->tle_cache[i].name, i,
+                     sattrack_radio_pick_callback, app);
+    shown++;
+  }
+  if (shown == 0) {
+    submenu_add_item(app->submenu, "No ham sats — sync first", 0xFF, NULL,
+                     app);
+  }
+  view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewSubmenu);
+}
+
+bool sattrack_scene_radio_pick_on_event(void *context, SceneManagerEvent event) {
+  UNUSED(context);
+  UNUSED(event);
+  return false;
+}
+
+void sattrack_scene_radio_pick_on_exit(void *context) {
+  SatTrackApp *app = context;
+  submenu_reset(app->submenu);
 }

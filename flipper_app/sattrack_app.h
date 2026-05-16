@@ -73,6 +73,7 @@ typedef enum {
   SatTrackSceneSatellitesAddCustom,
   SatTrackSceneLiveTrackPick,
   SatTrackSceneLiveTrack,
+  SatTrackSceneRadioPick,
   SatTrackSceneAbout,
   SatTrackSceneCount,
 } SatTrackScene;
@@ -204,6 +205,10 @@ typedef struct {
   uint32_t elapsed_seconds; // Seconds elapsed since sync
   bool last_sync_real;      // true if ESP32 responded with TIME/PASS data
   uint8_t selected_pass;
+  // If 0xFF, the user opened pass detail via a normal upcoming-pass tap.
+  // Otherwise this is a tle_cache index — the user tapped a currently-
+  // overhead satellite and the detail view should render in live mode.
+  uint8_t selected_overhead_idx;
 
   // Buffers
   char text_buffer[64];
@@ -291,6 +296,10 @@ void sattrack_scene_live_track_pick_on_exit(void *context);
 void sattrack_scene_live_track_on_enter(void *context);
 bool sattrack_scene_live_track_on_event(void *context, SceneManagerEvent event);
 void sattrack_scene_live_track_on_exit(void *context);
+
+void sattrack_scene_radio_pick_on_enter(void *context);
+bool sattrack_scene_radio_pick_on_event(void *context, SceneManagerEvent event);
+void sattrack_scene_radio_pick_on_exit(void *context);
 
 // Utility functions
 const char *sattrack_azimuth_to_direction(float azimuth);

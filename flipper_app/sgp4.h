@@ -107,6 +107,11 @@ double sgp4_unix_to_julian(uint32_t unixTime);
 uint32_t sgp4_julian_to_unix(double jd);
 double sgp4_gmst(double jd); // returns radians
 
+// Sun elevation (degrees) at the given Unix time and observer location.
+// Accurate to ~1 degree — plenty for "is it currently nighttime" decisions.
+double sgp4_sun_elevation_deg(uint32_t unixTime, double lat_deg,
+                              double lon_deg);
+
 #ifdef __cplusplus
 }
 #endif
