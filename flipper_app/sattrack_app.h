@@ -21,6 +21,8 @@
 #include <notification/notification_messages.h>
 #include <storage/storage.h>
 
+#include "sgp4.h"
+
 #define SATTRACK_VERSION "1.0.0"
 #define SATTRACK_MAX_SATELLITES 5
 #define SATTRACK_MAX_PASSES 20
@@ -67,7 +69,8 @@ typedef struct {
   bool valid;
 } Location;
 
-// Satellite TLE data
+// Satellite TLE data (legacy — kept for compat with existing array; the new
+// cache below is what Phase A+ uses).
 typedef struct {
   char name[25];
   char line1[70];
@@ -76,6 +79,17 @@ typedef struct {
   uint32_t fetch_time;
   bool valid;
 } SatelliteTLE;
+
+// Cached TLE persisted to SD; raw lines so we can re-parse with sgp4_parse_tle
+// after a load and propagate locally on the Flipper.
+typedef struct {
+  char name[25];        // Short id matching what comes in PASS lines (e.g. "ISS")
+  uint32_t norad_id;
+  char line1[70];
+  char line2[70];
+  uint32_t fetch_time;  // Unix epoch when this TLE was fetched
+  bool valid;
+} CachedTLE;
 
 // Pass prediction
 typedef struct {
@@ -124,6 +138,14 @@ typedef struct {
   SatellitePass passes[SATTRACK_MAX_PASSES];
   uint8_t pass_count;
   SatTrackSettings settings;
+
+  // Persisted TLE cache + corresponding parsed orbital elements (runtime
+  // only — re-parsed from line1/line2 after a load). Index alignment between
+  // tle_cache[] and tle_elements[] / tle_elements_valid[] is invariant.
+  CachedTLE tle_cache[SATTRACK_MAX_SATELLITES];
+  uint8_t tle_cache_count;
+  Sgp4Elements tle_elements[SATTRACK_MAX_SATELLITES];
+  bool tle_elements_valid[SATTRACK_MAX_SATELLITES];
 
   // UART
   FuriStreamBuffer *uart_rx_stream;

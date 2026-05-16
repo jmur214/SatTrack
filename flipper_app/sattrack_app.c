@@ -104,17 +104,39 @@ static const NotificationSequence sequence_sattrack_visual_only = {
 };
 
 // ============================================================================
-// Persisted state (settings + location + Wi-Fi credentials)
+// Persisted state (settings + location + Wi-Fi credentials + TLE cache)
 // ============================================================================
 #define SATTRACK_STATE_MAGIC 0x53415431u // 'SAT1'
-#define SATTRACK_STATE_VERSION 1u
+#define SATTRACK_STATE_VERSION 2u
 
+// V1 base — kept stable across versions so we can still read old files and
+// preserve user settings during upgrade.
 typedef struct {
   uint32_t magic;
   uint32_t version;
   SatTrackSettings settings;
   Location location;
-} SatTrackPersisted;
+} SatTrackPersistedBase;
+
+// V2 extension — appended after the base; presence implied by version >= 2.
+typedef struct {
+  uint8_t count;
+  CachedTLE entries[SATTRACK_MAX_SATELLITES];
+} SatTrackPersistedV2Ext;
+
+// Re-parse every cached TLE into the runtime elements array. Called after
+// load and after each successful sync.
+static void sattrack_reparse_cached_tles(SatTrackApp *app) {
+  for (uint8_t i = 0; i < SATTRACK_MAX_SATELLITES; i++) {
+    app->tle_elements_valid[i] = false;
+    if (i < app->tle_cache_count && app->tle_cache[i].valid) {
+      if (sgp4_parse_tle(app->tle_cache[i].line1, app->tle_cache[i].line2,
+                         &app->tle_elements[i])) {
+        app->tle_elements_valid[i] = true;
+      }
+    }
+  }
+}
 
 static void sattrack_save_state(SatTrackApp *app) {
   Storage *storage = furi_record_open(RECORD_STORAGE);
@@ -123,13 +145,20 @@ static void sattrack_save_state(SatTrackApp *app) {
   File *file = storage_file_alloc(storage);
   if (storage_file_open(file, SATTRACK_SETTINGS_FILE, FSAM_WRITE,
                         FSOM_CREATE_ALWAYS)) {
-    SatTrackPersisted blob = {
+    SatTrackPersistedBase base = {
         .magic = SATTRACK_STATE_MAGIC,
         .version = SATTRACK_STATE_VERSION,
         .settings = app->settings,
         .location = app->location,
     };
-    storage_file_write(file, &blob, sizeof(blob));
+    storage_file_write(file, &base, sizeof(base));
+
+    SatTrackPersistedV2Ext ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.count = app->tle_cache_count;
+    memcpy(ext.entries, app->tle_cache, sizeof(ext.entries));
+    storage_file_write(file, &ext, sizeof(ext));
+
     storage_file_close(file);
   } else {
     FURI_LOG_W(TAG, "Could not open settings file for write");
@@ -143,13 +172,26 @@ static void sattrack_load_state(SatTrackApp *app) {
   File *file = storage_file_alloc(storage);
   if (storage_file_open(file, SATTRACK_SETTINGS_FILE, FSAM_READ,
                         FSOM_OPEN_EXISTING)) {
-    SatTrackPersisted blob;
-    uint16_t read = storage_file_read(file, &blob, sizeof(blob));
-    if (read == sizeof(blob) && blob.magic == SATTRACK_STATE_MAGIC &&
-        blob.version == SATTRACK_STATE_VERSION) {
-      app->settings = blob.settings;
-      app->location = blob.location;
-      FURI_LOG_I(TAG, "Loaded persisted state");
+    SatTrackPersistedBase base;
+    uint16_t read = storage_file_read(file, &base, sizeof(base));
+    if (read == sizeof(base) && base.magic == SATTRACK_STATE_MAGIC) {
+      app->settings = base.settings;
+      app->location = base.location;
+      FURI_LOG_I(TAG, "Loaded persisted state v%lu",
+                 (unsigned long)base.version);
+
+      if (base.version >= 2) {
+        SatTrackPersistedV2Ext ext;
+        if (storage_file_read(file, &ext, sizeof(ext)) == sizeof(ext)) {
+          app->tle_cache_count = ext.count;
+          if (app->tle_cache_count > SATTRACK_MAX_SATELLITES) {
+            app->tle_cache_count = SATTRACK_MAX_SATELLITES;
+          }
+          memcpy(app->tle_cache, ext.entries, sizeof(app->tle_cache));
+          sattrack_reparse_cached_tles(app);
+          FURI_LOG_I(TAG, "Loaded %u cached TLEs", app->tle_cache_count);
+        }
+      }
     } else {
       FURI_LOG_W(TAG, "Settings file present but invalid; ignoring");
     }
@@ -157,6 +199,24 @@ static void sattrack_load_state(SatTrackApp *app) {
   }
   storage_file_free(file);
   furi_record_close(RECORD_STORAGE);
+}
+
+// Find or create a CachedTLE entry by short satellite id. Returns index or -1.
+static int8_t sattrack_tle_cache_slot(SatTrackApp *app, const char *sat_id) {
+  for (uint8_t i = 0; i < app->tle_cache_count; i++) {
+    if (strncmp(app->tle_cache[i].name, sat_id,
+                sizeof(app->tle_cache[i].name) - 1) == 0) {
+      return (int8_t)i;
+    }
+  }
+  if (app->tle_cache_count >= SATTRACK_MAX_SATELLITES) {
+    return -1;
+  }
+  int8_t slot = (int8_t)app->tle_cache_count++;
+  memset(&app->tle_cache[slot], 0, sizeof(app->tle_cache[slot]));
+  strncpy(app->tle_cache[slot].name, sat_id,
+          sizeof(app->tle_cache[slot].name) - 1);
+  return slot;
 }
 
 // Fire the configured alert sequence honoring the user's sound/vibration
@@ -1044,8 +1104,38 @@ static int32_t sync_worker_thread(void *context) {
       } else if (strncmp(line, "PASSES ", 7) == 0) {
         ctx->esp32_responded = true;
       } else if (strncmp(line, "TLE ", 4) == 0 ||
-                 strncmp(line, "TLE2 ", 5) == 0 ||
-                 strncmp(line, "ACK", 3) == 0) {
+                 strncmp(line, "TLE2 ", 5) == 0) {
+        // Format: "TLE <sat_id> <line1>" or "TLE2 <sat_id> <line2>"
+        bool is_line2 = (line[3] == '2');
+        char *p = line + (is_line2 ? 5 : 4);
+        char *sp = strchr(p, ' ');
+        if (sp) {
+          *sp = '\0';
+          const char *sat_id = p;
+          const char *tle_line = sp + 1;
+          int8_t slot = sattrack_tle_cache_slot(app, sat_id);
+          if (slot >= 0) {
+            char *dst = is_line2 ? app->tle_cache[slot].line2
+                                 : app->tle_cache[slot].line1;
+            size_t dst_size = is_line2 ? sizeof(app->tle_cache[slot].line2)
+                                       : sizeof(app->tle_cache[slot].line1);
+            strncpy(dst, tle_line, dst_size - 1);
+            dst[dst_size - 1] = '\0';
+            // Mark valid only once both lines are present.
+            if (app->tle_cache[slot].line1[0] && app->tle_cache[slot].line2[0]) {
+              app->tle_cache[slot].valid = true;
+              app->tle_cache[slot].fetch_time = ctx->synced_time;
+              if (sgp4_parse_tle(app->tle_cache[slot].line1,
+                                 app->tle_cache[slot].line2,
+                                 &app->tle_elements[slot])) {
+                app->tle_elements_valid[slot] = true;
+                FURI_LOG_I(TAG, "Cached + parsed TLE for %s", sat_id);
+              }
+            }
+          }
+        }
+        ctx->esp32_responded = true;
+      } else if (strncmp(line, "ACK", 3) == 0) {
         ctx->esp32_responded = true;
       } else if (strcmp(line, "DONE") == 0) {
         ctx->success = true;
@@ -1071,6 +1161,10 @@ static int32_t sync_worker_thread(void *context) {
     app->sync_tick = furi_get_tick();
     app->elapsed_seconds = 0;
     app->last_sync_real = ctx->esp32_responded;
+
+    // Persist the freshly cached TLEs so live tracking works after a reboot
+    // even when the ESP32 is unplugged.
+    sattrack_save_state(app);
   }
 
   ctx->success = true;

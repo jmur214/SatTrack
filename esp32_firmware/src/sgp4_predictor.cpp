@@ -223,6 +223,9 @@ bool sgp4Propagate(const OrbitalElements &elements, double minutesSinceEpoch,
   return true;
 }
 
+// Earth angular velocity (rad/s) — used for ECI->ECEF velocity transform.
+#define OMEGA_EARTH 7.2921150e-5
+
 void calculateLookAngles(const SatPosition &satPos,
                          const ObserverLocation &observer, uint32_t unixTime,
                          SatLookAngles &angles) {
@@ -230,49 +233,56 @@ void calculateLookAngles(const SatPosition &satPos,
   double lon = observer.longitude * DEG_TO_RAD;
   double alt = observer.altitude / 1000.0; // km
 
-  // Observer position in ECEF
   double sinLat = sin(lat);
   double cosLat = cos(lat);
+  double sinLon = sin(lon);
+  double cosLon = cos(lon);
   double N = WGS84_A / sqrt(1.0 - WGS84_E2 * sinLat * sinLat);
 
-  double obsX = (N + alt) * cosLat * cos(lon);
-  double obsY = (N + alt) * cosLat * sin(lon);
+  double obsX = (N + alt) * cosLat * cosLon;
+  double obsY = (N + alt) * cosLat * sinLon;
   double obsZ = (N * (1.0 - WGS84_E2) + alt) * sinLat;
 
-  // GMST for ECI to ECEF rotation
   double jd = unixToJulian(unixTime);
   double gmst = calculateGMST(jd);
+  double cg = cos(gmst), sg = sin(gmst);
 
-  // Rotate satellite from ECI to ECEF
-  double satEcefX = satPos.x * cos(gmst) + satPos.y * sin(gmst);
-  double satEcefY = -satPos.x * sin(gmst) + satPos.y * cos(gmst);
+  // Sat position ECI -> ECEF.
+  double satEcefX = satPos.x * cg + satPos.y * sg;
+  double satEcefY = -satPos.x * sg + satPos.y * cg;
   double satEcefZ = satPos.z;
 
-  // Range vector (ECEF)
+  // Sat velocity ECI -> ECEF: rotate, then subtract omega x r.
+  double rotVx = satPos.vx * cg + satPos.vy * sg;
+  double rotVy = -satPos.vx * sg + satPos.vy * cg;
+  double vEcefX = rotVx + OMEGA_EARTH * satEcefY;
+  double vEcefY = rotVy - OMEGA_EARTH * satEcefX;
+  double vEcefZ = satPos.vz;
+
+  // Range vector (observer is stationary in ECEF).
   double rx = satEcefX - obsX;
   double ry = satEcefY - obsY;
   double rz = satEcefZ - obsZ;
+  double rangeMag = sqrt(rx * rx + ry * ry + rz * rz);
+  angles.range = rangeMag;
 
-  angles.range = sqrt(rx * rx + ry * ry + rz * rz);
-
-  // Transform to topocentric (South, East, Up)
-  double sinLon = sin(lon);
-  double cosLon = cos(lon);
-
+  // Topocentric (south, east, up).
   double south = sinLat * cosLon * rx + sinLat * sinLon * ry - cosLat * rz;
   double east = -sinLon * rx + cosLon * ry;
   double up = cosLat * cosLon * rx + cosLat * sinLon * ry + sinLat * rz;
 
-  // Azimuth (from North, clockwise)
   angles.azimuth = atan2(east, -south) * RAD_TO_DEG;
   if (angles.azimuth < 0)
     angles.azimuth += 360.0;
-
-  // Elevation
   angles.elevation = atan2(up, sqrt(south * south + east * east)) * RAD_TO_DEG;
 
-  // Range rate (simplified)
-  angles.rangeRate = 0; // Could be calculated from velocity
+  // Range rate: project relative velocity onto the unit range vector.
+  if (rangeMag > 1e-9) {
+    angles.rangeRate =
+        (rx * vEcefX + ry * vEcefY + rz * vEcefZ) / rangeMag;
+  } else {
+    angles.rangeRate = 0.0;
+  }
 }
 
 int predictPasses(const OrbitalElements &elements, const char *satName,
