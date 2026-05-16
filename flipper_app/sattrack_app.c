@@ -938,18 +938,13 @@ static int8_t sattrack_find_elements_for(const SatTrackApp *app,
   return -1;
 }
 
-__attribute__((unused))
 static void sattrack_skychart_compute_arc(SatTrackApp *app) {
   app->skychart_arc_count = 0;
   app->skychart_live_valid = false;
 
-  if (app->selected_pass >= app->pass_count) {
-    return;
-  }
+  if (app->selected_pass >= app->pass_count) return;
   SatellitePass *pass = &app->passes[app->selected_pass];
-  if (pass->los_time <= pass->aos_time) {
-    return;
-  }
+  if (pass->los_time <= pass->aos_time) return;
 
   Sgp4Observer obs = {app->location.latitude, app->location.longitude,
                       app->location.altitude};
@@ -971,7 +966,12 @@ static void sattrack_skychart_compute_arc(SatTrackApp *app) {
         app->skychart_arc_count++;
       }
     }
-  } else {
+  }
+
+  // If the SGP4 path produced nothing usable (sub-horizon for the whole
+  // window, demo-pass timing that doesn't match the real TLE, etc.) fall
+  // through to the 3-point spline based on aos/peak/los azimuths.
+  if (app->skychart_arc_count == 0) {
     // Demo / no-TLE fallback: 3-point arc through (aos_az, 0), (mid, max), (los_az, 0).
     // Wraparound mid: if aos and los are >180° apart, swap to the short side.
     float aoa = pass->aos_azimuth;
@@ -999,7 +999,6 @@ static bool slot_label_is_demo(const SatTrackApp *app,
   return sattrack_find_elements_for(app, pass->sat_name) < 0;
 }
 
-__attribute__((unused))
 static void sattrack_skychart_update_live(SatTrackApp *app) {
   app->skychart_live_valid = false;
   if (app->selected_pass >= app->pass_count) return;
@@ -1025,7 +1024,8 @@ static void sattrack_skychart_update_live(SatTrackApp *app) {
 static void sattrack_skychart_draw(Canvas *canvas, void *model_ptr) {
   SkyChartModel *m = model_ptr;
   SatTrackApp *app = m->app;
-  if (app->selected_pass >= app->pass_count) {
+  if (!app || app->selected_pass >= app->pass_count) {
+    canvas_clear(canvas);
     return;
   }
   SatellitePass *pass = &app->passes[app->selected_pass];
@@ -1125,8 +1125,9 @@ static void sattrack_skychart_draw(Canvas *canvas, void *model_ptr) {
 }
 
 // Reusable buffer so the popup-text pointer remains valid across redraws.
-static char g_pass_detail_text[192];
+__attribute__((unused)) static char g_pass_detail_text[192];
 
+__attribute__((unused))
 static void sattrack_pass_detail_render(SatTrackApp *app) {
   if (app->selected_pass >= app->pass_count) return;
   SatellitePass *pass = &app->passes[app->selected_pass];
@@ -1173,27 +1174,21 @@ static void sattrack_pass_detail_render(SatTrackApp *app) {
 
 void sattrack_scene_pass_detail_on_enter(void *context) {
   SatTrackApp *app = context;
-
   if (app->selected_pass >= app->pass_count) {
     scene_manager_previous_scene(app->scene_manager);
     return;
   }
-
-  // Text popup — stable. The polar sky-chart view is implemented but parked
-  // until a crash fix lands (the custom-view path was MPU-faulting on
-  // hardware; reverting to popup keeps pass detail usable in the meantime).
-  popup_reset(app->popup);
-  popup_set_timeout(app->popup, 0);
-  popup_disable_timeout(app->popup);
-  sattrack_pass_detail_render(app);
-  view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewPopup);
+  sattrack_skychart_compute_arc(app);
+  sattrack_skychart_update_live(app);
+  view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewSkyChart);
 }
 
 bool sattrack_scene_pass_detail_on_event(void *context,
                                          SceneManagerEvent event) {
   SatTrackApp *app = context;
   if (event.type == SceneManagerEventTypeTick) {
-    sattrack_pass_detail_render(app);
+    sattrack_skychart_update_live(app);
+    with_view_model(app->skychart_view, SkyChartModel * m, { UNUSED(m); }, true);
     return true;
   }
   return false;
@@ -1201,7 +1196,8 @@ bool sattrack_scene_pass_detail_on_event(void *context,
 
 void sattrack_scene_pass_detail_on_exit(void *context) {
   SatTrackApp *app = context;
-  popup_reset(app->popup);
+  app->skychart_arc_count = 0;
+  app->skychart_live_valid = false;
 }
 
 // ============================================================================
