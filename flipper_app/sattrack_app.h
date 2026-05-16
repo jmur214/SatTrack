@@ -50,7 +50,7 @@ typedef enum {
   SatTrackViewLiveTrack,
 } SatTrackView;
 
-#define SATTRACK_SKYCHART_SAMPLES 30
+#define SATTRACK_SKYCHART_SAMPLES 16
 
 typedef struct {
   float azimuth;

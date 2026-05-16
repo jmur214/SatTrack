@@ -165,9 +165,17 @@ void sendPassPredictions() {
                    observerLocation.latitude, observerLocation.longitude,
                    observerLocation.altitude);
 
-  SatellitePass allPasses[MAX_PREDICTED_PASSES * ESP32_MAX_SATS];
-  int totalPasses = 0;
+  // 160-entry pass buffer is ~5.7 KB and overflows the Arduino main task's
+  // stack — heap-allocate instead.
   const int allCap = MAX_PREDICTED_PASSES * ESP32_MAX_SATS;
+  SatellitePass *allPasses = (SatellitePass *)malloc(sizeof(SatellitePass) *
+                                                     allCap);
+  if (!allPasses) {
+    USBSerial.println("Out of memory allocating pass buffer");
+    uartProtocol.sendError(500, "OOM");
+    return;
+  }
+  int totalPasses = 0;
 
   for (int i = 0; i < satCount && totalPasses < allCap; i++) {
     if (!cachedTLEs[i].valid)
@@ -214,6 +222,7 @@ void sendPassPredictions() {
   }
 
   Serial1.printf("PASSES %d\n", passesToSend);
+  free(allPasses);
 }
 
 /**

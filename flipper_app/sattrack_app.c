@@ -938,6 +938,7 @@ static int8_t sattrack_find_elements_for(const SatTrackApp *app,
   return -1;
 }
 
+__attribute__((unused))
 static void sattrack_skychart_compute_arc(SatTrackApp *app) {
   app->skychart_arc_count = 0;
   app->skychart_live_valid = false;
@@ -998,6 +999,7 @@ static bool slot_label_is_demo(const SatTrackApp *app,
   return sattrack_find_elements_for(app, pass->sat_name) < 0;
 }
 
+__attribute__((unused))
 static void sattrack_skychart_update_live(SatTrackApp *app) {
   app->skychart_live_valid = false;
   if (app->selected_pass >= app->pass_count) return;
@@ -1028,19 +1030,22 @@ static void sattrack_skychart_draw(Canvas *canvas, void *model_ptr) {
   }
   SatellitePass *pass = &app->passes[app->selected_pass];
 
-  const int CX = 31, CY = 32, R = 28;
+  // Geometry tuned so all four compass labels fit on the 128x64 screen:
+  // centre nudged up to keep S above the bottom edge, radius leaves room
+  // for E to sit clear of the right-side text panel.
+  const int CX = 28, CY = 33, R = 20;
 
   canvas_clear(canvas);
   canvas_set_color(canvas, ColorBlack);
 
-  // Horizon circle + crosshairs for orientation
   canvas_draw_circle(canvas, CX, CY, R);
   canvas_draw_dot(canvas, CX, CY);
 
-  // Compass labels (just outside the ring).
+  // Compass labels just outside the rim.
   canvas_set_font(canvas, FontSecondary);
-  canvas_draw_str_aligned(canvas, CX, CY - R - 1, AlignCenter, AlignBottom, "N");
-  canvas_draw_str_aligned(canvas, CX, CY + R + 1, AlignCenter, AlignTop, "S");
+  canvas_draw_str_aligned(canvas, CX, CY - R - 1, AlignCenter, AlignBottom,
+                          "N");
+  canvas_draw_str_aligned(canvas, CX, CY + R + 2, AlignCenter, AlignTop, "S");
   canvas_draw_str_aligned(canvas, CX - R - 2, CY, AlignRight, AlignCenter, "W");
   canvas_draw_str_aligned(canvas, CX + R + 2, CY, AlignLeft, AlignCenter, "E");
 
@@ -1077,7 +1082,7 @@ static void sattrack_skychart_draw(Canvas *canvas, void *model_ptr) {
 
   // Right-hand text panel.
   canvas_set_font(canvas, FontPrimary);
-  canvas_draw_str(canvas, 66, 10, pass->sat_name);
+  canvas_draw_str(canvas, 60, 10, pass->sat_name);
 
   canvas_set_font(canvas, FontSecondary);
   char buf[24];
@@ -1099,24 +1104,71 @@ static void sattrack_skychart_draw(Canvas *canvas, void *model_ptr) {
     else
       snprintf(buf, sizeof(buf), "%lus", (unsigned long)ss);
   }
-  canvas_draw_str(canvas, 66, 22, buf);
+  canvas_draw_str(canvas, 60, 22, buf);
 
   snprintf(buf, sizeof(buf), "Max %d", (int)pass->max_elevation);
-  canvas_draw_str(canvas, 66, 34, buf);
+  canvas_draw_str(canvas, 60, 34, buf);
 
   uint32_t dur = (pass->los_time > pass->aos_time)
                      ? (pass->los_time - pass->aos_time) / 60
                      : 0;
   snprintf(buf, sizeof(buf), "Dur %lum", (unsigned long)dur);
-  canvas_draw_str(canvas, 66, 46, buf);
+  canvas_draw_str(canvas, 60, 46, buf);
 
   if (app->skychart_live_valid) {
-    snprintf(buf, sizeof(buf), "El %d Az %d",
-             (int)app->skychart_live_el, (int)app->skychart_live_az);
-    canvas_draw_str(canvas, 66, 58, buf);
+    snprintf(buf, sizeof(buf), "El %d Az %d", (int)app->skychart_live_el,
+             (int)app->skychart_live_az);
+    canvas_draw_str(canvas, 60, 58, buf);
   } else if (slot_label_is_demo(app, pass)) {
-    canvas_draw_str(canvas, 66, 58, "(demo)");
+    canvas_draw_str(canvas, 60, 58, "(demo)");
   }
+}
+
+// Reusable buffer so the popup-text pointer remains valid across redraws.
+static char g_pass_detail_text[192];
+
+static void sattrack_pass_detail_render(SatTrackApp *app) {
+  if (app->selected_pass >= app->pass_count) return;
+  SatellitePass *pass = &app->passes[app->selected_pass];
+
+  char time_aos[8], time_los[8];
+  sattrack_format_time(pass->aos_time, time_aos, sizeof(time_aos));
+  sattrack_format_time(pass->los_time, time_los, sizeof(time_los));
+
+  uint32_t duration = (pass->los_time > pass->aos_time)
+                          ? (pass->los_time - pass->aos_time) / 60
+                          : 0;
+
+  uint32_t now = sattrack_now_unix(app);
+  char status[24];
+  if (now != 0 && now >= pass->los_time) {
+    snprintf(status, sizeof(status), "Past");
+  } else if (now != 0 && now >= pass->aos_time) {
+    snprintf(status, sizeof(status), "NOW");
+  } else {
+    uint32_t t = (now != 0) ? (pass->aos_time - now) : 0;
+    uint32_t hh = t / 3600, mm = (t % 3600) / 60, ss = t % 60;
+    if (hh > 0)
+      snprintf(status, sizeof(status), "%luh %lum %lus", (unsigned long)hh,
+               (unsigned long)mm, (unsigned long)ss);
+    else if (mm > 0)
+      snprintf(status, sizeof(status), "%lum %lus", (unsigned long)mm,
+               (unsigned long)ss);
+    else
+      snprintf(status, sizeof(status), "%lus", (unsigned long)ss);
+  }
+
+  snprintf(g_pass_detail_text, sizeof(g_pass_detail_text),
+           "In: %s\n"
+           "Rise: %s (%s)\n"
+           "Set:  %s (%s)\n"
+           "Max: %d deg  Dur: %lu min",
+           status, time_aos, sattrack_azimuth_to_direction(pass->aos_azimuth),
+           time_los, sattrack_azimuth_to_direction(pass->los_azimuth),
+           (int)pass->max_elevation, (unsigned long)duration);
+
+  popup_set_header(app->popup, pass->sat_name, 64, 3, AlignCenter, AlignTop);
+  popup_set_text(app->popup, g_pass_detail_text, 64, 18, AlignCenter, AlignTop);
 }
 
 void sattrack_scene_pass_detail_on_enter(void *context) {
@@ -1127,19 +1179,21 @@ void sattrack_scene_pass_detail_on_enter(void *context) {
     return;
   }
 
-  sattrack_skychart_compute_arc(app);
-  sattrack_skychart_update_live(app);
-  view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewSkyChart);
+  // Text popup — stable. The polar sky-chart view is implemented but parked
+  // until a crash fix lands (the custom-view path was MPU-faulting on
+  // hardware; reverting to popup keeps pass detail usable in the meantime).
+  popup_reset(app->popup);
+  popup_set_timeout(app->popup, 0);
+  popup_disable_timeout(app->popup);
+  sattrack_pass_detail_render(app);
+  view_dispatcher_switch_to_view(app->view_dispatcher, SatTrackViewPopup);
 }
 
 bool sattrack_scene_pass_detail_on_event(void *context,
                                          SceneManagerEvent event) {
   SatTrackApp *app = context;
   if (event.type == SceneManagerEventTypeTick) {
-    sattrack_skychart_update_live(app);
-    // Trigger a redraw by committing the view model (data is read directly
-    // from the app struct, but the commit forces the dispatcher to repaint).
-    with_view_model(app->skychart_view, SkyChartModel * m, { UNUSED(m); }, true);
+    sattrack_pass_detail_render(app);
     return true;
   }
   return false;
@@ -1147,8 +1201,7 @@ bool sattrack_scene_pass_detail_on_event(void *context,
 
 void sattrack_scene_pass_detail_on_exit(void *context) {
   SatTrackApp *app = context;
-  app->skychart_arc_count = 0;
-  app->skychart_live_valid = false;
+  popup_reset(app->popup);
 }
 
 // ============================================================================
@@ -1527,7 +1580,9 @@ void sattrack_scene_sync_on_enter(void *context) {
 
   app->uart_worker = furi_thread_alloc();
   furi_thread_set_name(app->uart_worker, "SatTrackSync");
-  furi_thread_set_stack_size(app->uart_worker, 2048);
+  // 4 KB: holds the 256-byte SAT_LIST buffer, 256-byte line buffer,
+  // assorted wifi/loc cmd buffers, plus snprintf/scanf overhead.
+  furi_thread_set_stack_size(app->uart_worker, 4096);
   furi_thread_set_context(app->uart_worker, &sync_ctx);
   furi_thread_set_callback(app->uart_worker, sync_worker_thread);
   furi_thread_start(app->uart_worker);
