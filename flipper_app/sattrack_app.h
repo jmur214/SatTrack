@@ -185,6 +185,7 @@ typedef struct {
   uint8_t live_track_tle_index; // Index into tle_cache[] / tle_elements[]
   Sgp4LookAngles live_track_angles;
   bool live_track_have_data;
+  bool live_track_show_doppler; // OK toggles tracking <-> Doppler
 
   // UART
   FuriStreamBuffer *uart_rx_stream;

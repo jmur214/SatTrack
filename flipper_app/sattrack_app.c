@@ -502,6 +502,7 @@ typedef struct {
 } LiveTrackModel;
 static void sattrack_skychart_draw(Canvas *canvas, void *model_ptr);
 static void sattrack_live_track_draw(Canvas *canvas, void *model_ptr);
+static bool sattrack_live_track_input(InputEvent *event, void *context);
 
 static SatTrackApp *sattrack_app_alloc(void) {
   SatTrackApp *app = malloc(sizeof(SatTrackApp));
@@ -594,6 +595,8 @@ static SatTrackApp *sattrack_app_alloc(void) {
   with_view_model(app->live_track_view, LiveTrackModel * m, { m->app = app; },
                   false);
   view_set_draw_callback(app->live_track_view, sattrack_live_track_draw);
+  view_set_input_callback(app->live_track_view, sattrack_live_track_input);
+  view_set_context(app->live_track_view, app);
   view_dispatcher_add_view(app->view_dispatcher, SatTrackViewLiveTrack,
                            app->live_track_view);
 
@@ -2215,6 +2218,30 @@ static void sattrack_live_track_timer_cb(void *context) {
                   true);
 }
 
+// Catalog entry for the currently tracked sat (NULL if not in catalog or
+// no sat selected). Phase E/F use this for radio frequencies.
+static const CatalogEntry *sattrack_live_track_catalog(SatTrackApp *app) {
+  if (app->live_track_tle_index >= app->tle_cache_count) return NULL;
+  uint32_t norad = app->tle_cache[app->live_track_tle_index].norad_id;
+  if (norad == 0) return NULL;
+  return sat_catalog_lookup(norad);
+}
+
+static bool sattrack_live_track_input(InputEvent *event, void *context) {
+  SatTrackApp *app = context;
+  if (event->type == InputTypeShort && event->key == InputKeyOk) {
+    // Only toggle into Doppler mode if this sat has a known downlink.
+    const CatalogEntry *e = sattrack_live_track_catalog(app);
+    if (e && e->downlink_hz > 0) {
+      app->live_track_show_doppler = !app->live_track_show_doppler;
+      with_view_model(app->live_track_view, LiveTrackModel * m, { UNUSED(m); },
+                      true);
+      return true;
+    }
+  }
+  return false;
+}
+
 static void sattrack_live_track_draw(Canvas *canvas, void *model_ptr) {
   LiveTrackModel *m = model_ptr;
   SatTrackApp *app = m->app;
@@ -2229,31 +2256,55 @@ static void sattrack_live_track_draw(Canvas *canvas, void *model_ptr) {
   canvas_set_font(canvas, FontPrimary);
   canvas_draw_str(canvas, 2, 10, name);
 
+  // Mode indicator in the top-right when Doppler is available.
+  const CatalogEntry *cat = sattrack_live_track_catalog(app);
   canvas_set_font(canvas, FontSecondary);
+  if (cat && cat->downlink_hz > 0) {
+    canvas_draw_str_aligned(canvas, 126, 10, AlignRight, AlignBottom,
+                            app->live_track_show_doppler ? "DOP" : "AZ/EL");
+  }
 
-  char buf[32];
   if (!app->live_track_have_data) {
     canvas_draw_str(canvas, 2, 32, "computing...");
     return;
   }
 
-  // Text panel on the left.
-  snprintf(buf, sizeof(buf), "Az %3d", (int)app->live_track_angles.azimuth);
-  canvas_draw_str(canvas, 2, 24, buf);
+  char buf[40];
+  if (app->live_track_show_doppler && cat && cat->downlink_hz > 0) {
+    double rr = app->live_track_angles.rangeRate;
+    // f_observed = f_emitted * (1 - rangeRate / c) on the downlink.
+    double rx = (double)cat->downlink_hz * (1.0 - rr / SGP4_LIGHT_SPEED_KMS);
+    snprintf(buf, sizeof(buf), "RX %.4f", rx / 1.0e6);
+    canvas_draw_str(canvas, 2, 24, buf);
 
-  snprintf(buf, sizeof(buf), "El %3d", (int)app->live_track_angles.elevation);
-  canvas_draw_str(canvas, 2, 36, buf);
+    if (cat->uplink_hz > 0) {
+      // Operator transmits at f_emitted * (1 + rangeRate / c) to land on
+      // the sat's nominal uplink.
+      double tx = (double)cat->uplink_hz * (1.0 + rr / SGP4_LIGHT_SPEED_KMS);
+      snprintf(buf, sizeof(buf), "TX %.4f", tx / 1.0e6);
+      canvas_draw_str(canvas, 2, 36, buf);
+    } else {
+      canvas_draw_str(canvas, 2, 36, "TX  --");
+    }
 
-  snprintf(buf, sizeof(buf), "%d km", (int)app->live_track_angles.range);
-  canvas_draw_str(canvas, 2, 48, buf);
+    snprintf(buf, sizeof(buf), "%+.2f km/s", rr);
+    canvas_draw_str(canvas, 2, 48, buf);
+    snprintf(buf, sizeof(buf), "El %3d", (int)app->live_track_angles.elevation);
+    canvas_draw_str(canvas, 2, 60, buf);
+  } else {
+    snprintf(buf, sizeof(buf), "Az %3d", (int)app->live_track_angles.azimuth);
+    canvas_draw_str(canvas, 2, 24, buf);
+    snprintf(buf, sizeof(buf), "El %3d", (int)app->live_track_angles.elevation);
+    canvas_draw_str(canvas, 2, 36, buf);
+    snprintf(buf, sizeof(buf), "%d km", (int)app->live_track_angles.range);
+    canvas_draw_str(canvas, 2, 48, buf);
+    snprintf(buf, sizeof(buf), "%+.1f km/s",
+             (double)app->live_track_angles.rangeRate);
+    canvas_draw_str(canvas, 2, 60, buf);
+  }
 
-  snprintf(buf, sizeof(buf), "%+.1f km/s",
-           (double)app->live_track_angles.rangeRate);
-  canvas_draw_str(canvas, 2, 60, buf);
-
-  // Compass arrow on the right showing current azimuth direction. Below
-  // horizon: draw a hollow ring instead of an arrow.
-  const int cx = 96, cy = 32, r = 22;
+  // Compass arrow always present on the right.
+  const int cx = 96, cy = 36, r = 20;
   canvas_draw_circle(canvas, cx, cy, r);
   canvas_draw_str_aligned(canvas, cx, cy - r - 1, AlignCenter, AlignBottom, "N");
 
@@ -2264,7 +2315,6 @@ static void sattrack_live_track_draw(Canvas *canvas, void *model_ptr) {
     canvas_draw_line(canvas, cx, cy, ex, ey);
     canvas_draw_disc(canvas, ex, ey, 2);
   } else {
-    canvas_set_font(canvas, FontSecondary);
     canvas_draw_str_aligned(canvas, cx, cy, AlignCenter, AlignCenter, "below");
   }
 }
@@ -2272,6 +2322,7 @@ static void sattrack_live_track_draw(Canvas *canvas, void *model_ptr) {
 void sattrack_scene_live_track_on_enter(void *context) {
   SatTrackApp *app = context;
   app->live_track_have_data = false;
+  app->live_track_show_doppler = false;
 
   if (!app->live_track_timer) {
     app->live_track_timer = furi_timer_alloc(
